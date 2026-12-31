@@ -97,3 +97,10 @@ already uses. The whatsmeow pin did not change.
 `github.com/segmentio/asm`, `golang.org/x/oauth2`). The same versions the Telegram and reminders modules of the same family already use (the hub at the release
 this module is built against). They raise `github.com/mattn/go-isatty` v0.0.20 -> v0.0.24 and `go.yaml.in/yaml/v3`
 v3.0.5 -> v3.0.6 (indirect). The whatsmeow pin did not change.
+
+## 2026-12-31: 64f7de68a738 -> 64f7de68a738: vendor only: family-hub contract at setup-code
+
+`github.com/devXpro/family-hub v1.23.1-0.20261231150624-7c7356209047`, the commit 7c735620 of the hub's branch
+`setup-code` ("contract: setup codes"): `contract.FieldCode`, `SetupState.Codes` and `ValidSetupCode`, which the linking
+in the hub's Setup (module 1.1.0) needs. Same author, nothing new in the tree. To be repinned to the hub's `v1.24.0` tag
+at its release. The whatsmeow pin did not change.

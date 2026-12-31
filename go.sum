@@ -10,8 +10,8 @@ github.com/coder/websocket v1.8.16 h1:3u7G2/C4IF5ncN2CgWFzJDxi6r2YcAkrH4iuhW9Ufw
 github.com/coder/websocket v1.8.16/go.mod h1:slZlZ2RCpBuY7SoXP2ua+STdhFHqyi8S9HbNrP06H18=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
-github.com/devXpro/family-hub v1.23.0 h1:X81kZFV6nonxBULz/5WVciM59wEX5qAGqYMHI3O/eXY=
-github.com/devXpro/family-hub v1.23.0/go.mod h1:1cRJgAld2xSmxddNaFAnhOh8R1jr3c902+SFj51zg6o=
+github.com/devXpro/family-hub v1.23.1-0.20261231150624-7c7356209047 h1:nO0nqBYCPAbyGbHQSEv8gUjhQaWdGQmC8WaktMW40Q4=
+github.com/devXpro/family-hub v1.23.1-0.20261231150624-7c7356209047/go.mod h1:1cRJgAld2xSmxddNaFAnhOh8R1jr3c902+SFj51zg6o=
 github.com/elliotchance/orderedmap/v3 v3.1.0 h1:j4DJ5ObEmMBt/lcwIecKcoRxIQUEnw0L804lXYDt/pg=
 github.com/elliotchance/orderedmap/v3 v3.1.0/go.mod h1:G+Hc2RwaZvJMcS4JpGCOyViCnGeKf0bTYCGTO4uhjSo=
 github.com/golang-jwt/jwt/v5 v5.3.1 h1:kYf81DTWFe7t+1VvL7eS+jKFVWaUnK9cB1qbwn63YCY=

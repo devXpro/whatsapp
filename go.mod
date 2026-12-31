@@ -5,7 +5,7 @@ go 1.26.0
 toolchain go1.26.12
 
 require (
-	github.com/devXpro/family-hub v1.23.0
+	github.com/devXpro/family-hub v1.23.1-0.20261231150624-7c7356209047
 	github.com/google/uuid v1.6.0
 	github.com/modelcontextprotocol/go-sdk v1.8.0
 	github.com/rs/zerolog v1.35.1
