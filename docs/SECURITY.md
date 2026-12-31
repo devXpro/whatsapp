@@ -27,7 +27,9 @@ that holds a key, a contact or a message is sealed.
 | state, timestamps, counters (including the day's send count) | plain |
 
 Never kept: the pairing code, the QR string, a phone number in clear, drafts, downloaded media (fetched on request,
-size-capped, returned, dropped). WhatsApp's own plaintext buffers (`EnableDecryptedEventBuffer`,
+size-capped, returned, dropped). The pairing code lives in the RAM of the person's worker until it is typed or runs out
+(about 3 minutes), and it is answered only in that person's own setup (`SetupState.codes`, which the hub never logs,
+audits, caches or stores); the number typed at the setup's first step is passed to WhatsApp and never echoed back. WhatsApp's own plaintext buffers (`EnableDecryptedEventBuffer`,
 `UseRetryMessageStore`) stay off.
 
 Keys exist in clear only in the RAM of the person's worker process, handed over by the module at its start over a
@@ -63,7 +65,8 @@ Three layers hold that:
 | Theft of the disk or of a backup | Sealed per person; the KEK lives apart (`$HUB_KEK_FILE`) and off-host backups are encrypted to a key that is not on the server. |
 | A request to somewhere else than WhatsApp | The dialer refuses private, loopback and link-local addresses; WhatsApp's own requests follow redirects only on `*.whatsapp.net`, `*.whatsapp.com` and `*.fbcdn.net`; the one exception is an attachment link of an approved draft, fetched from any public address, with redirects to public addresses only (it tells that site the hub's address and the time of the send); environment proxies are ignored. With the hub's tunnel the traffic leaves through the family's line. |
 | A poisoned or malicious dependency update | Pinned commit, vendored tree, offline builds, no bot, a CI guard that fails an unrecorded change of `vendor/`, and a reviewed checklist per bump (`BUMP.md`). |
-| Another session taking the device over (a stolen session, or a second instance of the module) | WhatsApp's "stream replaced" leaves the person's account in an error state with no automatic reconnect; the first status call (the tab, a tool) an hour later reconnects. |
+| Someone of the family asking a code for another person's number | The setup is per person (`acc`, `sub` of the identity, never a parameter): a code is shown only to the person who asked, and it links that person's own device only once it is typed on the phone of that number (WhatsApp shows a notice there). At most 5 codes per person in an hour, also across signing out and starting over. |
+| Another session taking the device over (a stolen session, or a second instance of the module) | WhatsApp's "stream replaced" leaves the person's account in an error state with no automatic reconnect; the first status call (the Setup, a tool) an hour later reconnects. |
 | The account being flagged by WhatsApp | The module never goes online, never types, never sets presence, never marks read by itself, starts no chat, caps sends and waits 24 hours after pairing. It cannot make an unofficial client safe: see the README. |
 
 Accepted: the root user of the hub's server can read a running worker's memory, so it can read the keys and messages

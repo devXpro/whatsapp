@@ -3,8 +3,9 @@
 A [Family Hub](https://github.com/devXpro/family-hub) module: your own WhatsApp in your assistant. Each person of a
 family links their own WhatsApp as a companion device (like WhatsApp Web) and reads, searches and sends messages
 through ChatGPT or Claude; nobody else, in the family or outside it, sees it. Connector URL:
-`https://<hub>/mcp/whatsapp`. Version 1.0.0 (`version` in `hub-module.yaml` and in `cmd/whatsapp/main.go`), in
-development.
+`https://<hub>/mcp/whatsapp`. Version 1.1.0 (`version` in `hub-module.yaml` and in `cmd/whatsapp/main.go`). It needs
+Family Hub v1.24.0 or later: the linking runs in the hub's own Setup, which shows the module's pairing code; the
+module has no tab of its own.
 
 It is an unofficial client built on [whatsmeow](https://github.com/tulir/whatsmeow), the Go library of the Matrix
 bridges. **Read the next section before you link a number.**
@@ -46,20 +47,23 @@ a hidden id shows `lid:<digits>` instead of a number. An edit or a deletion coun
 and in drafts to them. The assistant must not
 send anything without a prepared draft and your yes to that draft, and reading or searching never sends.
 
-## Connecting (per person, on the module's tab in the hub)
+## Linking (per person, in the hub's Setup)
 
-1. Open the module's tab and choose **Link WhatsApp**. The form asks for the phone number of the phone your WhatsApp
-   is on, with `+` and the country code.
-2. The tab shows a code of 8 characters (`ABCD-EFGH`), valid for a few minutes. On the phone: WhatsApp, **Linked
-   devices**, **Link a device**, **Link with phone number instead**, and type the code. The device is called
-   "Chrome (Mac OS)" in your list of linked devices.
-3. The tab says "Connected" and fills in your recent chats. For the first 24 hours the module sends nothing.
+1. In the Family Hub open **Services → WhatsApp → Setup**. The first step asks for the phone number of the phone your
+   WhatsApp is on, with `+` and the country code.
+2. The next step shows a code of 8 characters (`ABCD-EFGH`, with a Copy button), valid for about 3 minutes. On the
+   phone: WhatsApp, **Linked devices**, **Link a device**, **Link with phone number instead**, and type the code. The
+   device is called "Chrome (Mac OS)" in your list of linked devices. The Setup checks by itself (or tap **Check**)
+   and says the code expired if it was not typed in time: send the number again for a new one. At most 5 codes an
+   hour.
+3. The Setup then shows WhatsApp as set up, and the module fills in your recent chats. For the first 24 hours it sends
+   nothing.
 
-**Disconnect** in the tab, **person delete** and **account delete** unlink the device in WhatsApp (as far as WhatsApp
-answers) and erase the person's keys and messages. If you remove the device in WhatsApp (or leave the phone offline
-for 14 days) the tab asks you to link again; your chats stay readable meanwhile, but nothing can be sent until you
-link the same number again. Linking another number starts with no chats at all. Once linked, the tab's page names
-the last 3 digits of the linked number.
+**Signing out** of the Setup, **person delete** and **account delete** unlink the device in WhatsApp (as far as
+WhatsApp answers) and erase the person's keys and messages. If you remove the device in WhatsApp (or leave the phone
+offline for 14 days) the module shows "needs setup" and the Setup says the phone unlinked it: link again; your chats
+stay readable meanwhile, but nothing can be sent until you link the same number again. Linking another number starts
+with no chats at all.
 
 ## What is kept, and what never is
 
@@ -93,14 +97,16 @@ account's address stable, which is better for the account than a data-centre add
 make test          # unit tests (WhatsApp is faked; no test touches the network)
 make integration   # the Mongo suites, in a throwaway mongo:8.0 container (WHATSAPP_TEST_MONGO names a server instead),
                    # and the end-to-end test: the binary built with the e2e tag, real worker processes serving a fake
-                   # account (internal/e2efake), every tool over MCP, pairing, deletes, and the marker checks
+                   # account (internal/e2efake), every tool over MCP, linking in the setup, sign-out, deletes, and
+                   # the marker checks
 make lint          # golangci-lint
 make vuln          # govulncheck
 make vendor        # after a dependency change (then see docs/BUMP.md)
 make vendor-guard BASE=main            # the CI guard: vendor/ or the whatsmeow pin changed needs a BUMP.md entry
 make fuzz          # every fuzz target, FUZZTIME (default 30s, at most 60s) each
 make build-budget  # the image build under the hub deployer's limits (2 GiB, 2 CPUs; Docker)
-make check FAMILY_HUB=../family-hub   # hubctl: static rules, docker build, sandboxed run, conformance
+make check FAMILY_HUB=../family-hub   # hubctl (a hub checkout at v1.24.0 or later): static rules, docker build,
+                                      # sandboxed run, conformance
 ```
 
 No test connects to WhatsApp, and none may: a real account is linked only by its owner, on a live hub.
