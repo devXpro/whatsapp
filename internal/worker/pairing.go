@@ -21,6 +21,10 @@ type pairState struct {
 	ready   chan struct{} // closed on the first QR event: the socket is up and the server waits for a link
 	once    sync.Once
 	timer   *time.Timer
+	// from is the state the link started from (not paired, or logged out with detail fromDetail): a link that ends
+	// without a device goes back there, so a logged-out person keeps their archive and their sign-out.
+	from       account.State
+	fromDetail string
 }
 
 func (p *pairState) markReady() { p.once.Do(func() { close(p.ready) }) }
@@ -65,9 +69,10 @@ func (a *Account) StartPairing(ctx context.Context, phone string) (account.Pairi
 		a.mu.Unlock()
 		return account.Pairing{}, account.ErrAlreadyPaired
 	}
+	p := &pairState{phone: digits, ready: make(chan struct{})}
+	p.from, p.fromDetail = a.originLocked()
 	a.clearPairingLocked()
 	old := a.detachLocked()
-	p := &pairState{phone: digits, ready: make(chan struct{})}
 	a.pairing = p
 	cli := a.attachLocked(a.d.Devices.NewDevice())
 	gen := a.gen
@@ -79,6 +84,12 @@ func (a *Account) StartPairing(ctx context.Context, phone string) (account.Pairi
 
 	if err := cli.Connect(a.ctx); err != nil {
 		a.abortPairing(gen, "connect_failure")
+		return account.Pairing{}, account.ErrUnavailable
+	}
+	if a.genNow() != gen {
+		// Superseded (or stopped) while connecting: whoever detached this client could not close a socket that was
+		// not there yet, so it is closed here.
+		cli.Disconnect()
 		return account.Pairing{}, account.ErrUnavailable
 	}
 	wait := time.NewTimer(a.lim.QRWait)
@@ -95,10 +106,7 @@ func (a *Account) StartPairing(ctx context.Context, phone string) (account.Pairi
 	code, err := cli.PairPhone(ctx, digits, true)
 	if err != nil {
 		a.abortPairing(gen, "pair_failed")
-		if errors.Is(err, whatsmeow.ErrPhoneNumberTooShort) || errors.Is(err, whatsmeow.ErrPhoneNumberIsNotInternational) {
-			return account.Pairing{}, account.ErrInvalidPhone
-		}
-		return account.Pairing{}, account.ErrUnavailable
+		return account.Pairing{}, pairErr(err)
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -107,6 +115,31 @@ func (a *Account) StartPairing(ctx context.Context, phone string) (account.Pairi
 	}
 	a.setCodeLocked(p, code, gen)
 	return *a.st.Pairing, nil
+}
+
+// pairErr is the account error of a refused PairPhone: a number WhatsApp does not take, WhatsApp's own limit of
+// codes (IQ 429), or anything else as unavailable.
+func pairErr(err error) error {
+	var iq *whatsmeow.IQError
+	switch {
+	case errors.Is(err, whatsmeow.ErrPhoneNumberTooShort), errors.Is(err, whatsmeow.ErrPhoneNumberIsNotInternational):
+		return account.ErrInvalidPhone
+	case errors.Is(err, whatsmeow.ErrIQRateOverLimit), errors.As(err, &iq) && iq.Code == 429:
+		return account.ErrRateLimited
+	}
+	return account.ErrUnavailable
+}
+
+// originLocked is the state (and its detail) a new link starts from: logged out, the state of the pending link it
+// replaces, or not paired.
+func (a *Account) originLocked() (account.State, string) {
+	switch {
+	case a.st.State == account.StateLoggedOut:
+		return account.StateLoggedOut, a.st.Detail
+	case a.st.State == account.StatePairing && a.pairing != nil:
+		return a.pairing.from, a.pairing.fromDetail
+	}
+	return account.StateNotPaired, ""
 }
 
 // setCodeLocked shows a code until it expires.
@@ -132,16 +165,21 @@ func (a *Account) clearPairingLocked() {
 	a.st.Pairing = nil
 }
 
-// abortPairing ends a pending link of client generation gen: the socket closes and the account is not paired.
+// abortPairing ends a pending link of client generation gen: the socket closes and the account is not paired, or
+// logged out again when the link started there.
 func (a *Account) abortPairing(gen int, detail string) {
 	a.mu.Lock()
 	if gen != a.gen || a.pairing == nil {
 		a.mu.Unlock()
 		return
 	}
+	state := account.StateNotPaired
+	if a.pairing.from == account.StateLoggedOut {
+		state, detail = account.StateLoggedOut, a.pairing.fromDetail
+	}
 	a.clearPairingLocked()
 	cli := a.detachLocked()
-	a.setStateLocked(account.StateNotPaired, detail)
+	a.setStateLocked(state, detail)
 	a.mu.Unlock()
 	if cli != nil {
 		cli.Disconnect()

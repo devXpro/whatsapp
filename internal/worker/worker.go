@@ -241,11 +241,20 @@ func New(ctx context.Context, d Deps) (*Account, error) {
 	if err != nil {
 		return nil, errors.New("worker: the message store cannot be read")
 	}
+	// The stored chats of an account the phone unlinked outlive its device: such a person is logged out, not "not
+	// paired", so they keep their sign-out (and nothing takes them for a person who never linked).
+	_, owned, err := d.Messages.Owner(ctx, "")
+	if err != nil {
+		return nil, errors.New("worker: the message store cannot be read")
+	}
 	now := d.Now()
-	if dev != nil && dev.ID != nil {
+	switch {
+	case dev != nil && dev.ID != nil:
 		a.st = account.Status{State: account.StateConnecting, Since: now, PairedAt: pairedAt, PhoneTail: phoneTail(*dev.ID)}
 		a.attachLocked(dev)
-	} else {
+	case owned:
+		a.st = account.Status{State: account.StateLoggedOut, Since: now, Detail: "logged_out"}
+	default:
 		a.st = account.Status{State: account.StateNotPaired, Since: now}
 	}
 	go a.historyLoop()
