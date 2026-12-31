@@ -88,6 +88,12 @@ type Config struct {
 	StopTimeout time.Duration
 	// LogoutTimeout bounds the worker's Logout in Forget; 0: 15 s.
 	LogoutTimeout time.Duration
+	// ForgetTimeout bounds a whole Forget, which runs to its end even when the context it was called with ends
+	// first (a sign-out the person left, the hub's timeout); 0: 100 s.
+	ForgetTimeout time.Duration
+	// IdleUnlinked is how long a worker may run with nothing linked (not paired) and no Get before Reap lets the
+	// person go; 0: 1 minute.
+	IdleUnlinked time.Duration
 
 	// Tests only.
 	clock  clock
@@ -173,6 +179,12 @@ func New(cfg Config) (*Supervisor, error) {
 	if cfg.LogoutTimeout <= 0 {
 		cfg.LogoutTimeout = 15 * time.Second
 	}
+	if cfg.ForgetTimeout <= 0 {
+		cfg.ForgetTimeout = 100 * time.Second
+	}
+	if cfg.IdleUnlinked <= 0 {
+		cfg.IdleUnlinked = time.Minute
+	}
 	if cfg.clock == nil {
 		cfg.clock = realClock{}
 	}
@@ -233,6 +245,7 @@ func (s *Supervisor) Get(_ context.Context, acc, sub string) (account.Account, e
 		s.log.Info("a worker restarts after its crash loop", zap.String("worker", sl.tag))
 		s.startLoop(sl)
 	}
+	sl.used = s.cfg.clock.Now()
 	return personAccount{sl: sl}, nil
 }
 
@@ -258,7 +271,8 @@ func (s *Supervisor) startLoop(sl *slot) {
 // Forget implements account.Manager: the worker logs out (bounded by Config.LogoutTimeout) and stops, the main
 // process wipes the person's records (Config.Wipe), and the person's key is dropped. A person whose worker is down
 // is not logged out of WhatsApp, but their records go all the same. When the wipe fails the key stays, so the
-// hub's retry of the delete finds the person again.
+// hub's retry of the delete finds the person again. It runs on its own bound (Config.ForgetTimeout), not ctx's
+// end: a sign-out whose request went away still happens.
 func (s *Supervisor) Forget(ctx context.Context, acc, sub string) error {
 	who := vault.Person{Account: acc, Person: sub}
 	s.mu.Lock()
@@ -275,7 +289,14 @@ func (s *Supervisor) Forget(ctx context.Context, acc, sub string) error {
 		sl.forgetting = true
 	}
 	s.mu.Unlock()
+	return s.forget(ctx, who, sl)
+}
 
+// forget is Forget of who once their slot sl (nil: none runs) is claimed (sl.forgetting is set).
+func (s *Supervisor) forget(ctx context.Context, who vault.Person, sl *slot) error {
+	ctx, cancelAll := context.WithTimeout(context.WithoutCancel(ctx), s.cfg.ForgetTimeout)
+	defer cancelAll()
+	acc, sub := who.Account, who.Person
 	if sl != nil {
 		lctx, cancel := context.WithTimeout(ctx, s.cfg.LogoutTimeout)
 		c, err := sl.client(lctx)
@@ -300,6 +321,82 @@ func (s *Supervisor) Forget(ctx context.Context, acc, sub string) error {
 		}
 	}
 	return s.cfg.Keys.Delete(ctx, acc, sub)
+}
+
+// reapEvery is how often Run reaps.
+const reapEvery = time.Minute
+
+// Run reaps (Reap) every minute until ctx ends.
+func (s *Supervisor) Run(ctx context.Context) {
+	t := time.NewTicker(reapEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s.Reap(ctx)
+		}
+	}
+}
+
+// Reap lets go of every person whose worker has had nothing linked for Config.IdleUnlinked: it is up, not paired
+// (a pairing code that expired or was never typed, a pairing WhatsApp refused, a worker started for nothing) and
+// nobody asked for it (Get) in that time. Such a person holds no device and no chats (a link the phone ended is
+// logged out, not this), so Forget takes their key and frees their worker slot for others.
+func (s *Supervisor) Reap(ctx context.Context) {
+	type idle struct {
+		who  vault.Person
+		sl   *slot
+		used time.Time
+	}
+	now := s.cfg.clock.Now()
+	var found []idle
+	s.mu.Lock()
+	for who, sl := range s.slots {
+		if !s.closed && !sl.forgetting && now.Sub(sl.used) >= s.cfg.IdleUnlinked {
+			found = append(found, idle{who: who, sl: sl, used: sl.used})
+		}
+	}
+	s.mu.Unlock()
+	for _, f := range found {
+		if !s.unlinked(ctx, f.sl) {
+			continue
+		}
+		s.mu.Lock()
+		claim := !s.closed && s.slots[f.who] == f.sl && !f.sl.forgetting && f.sl.used.Equal(f.used)
+		if claim {
+			f.sl.forgetting = true
+		}
+		s.mu.Unlock()
+		if !claim { // a Get came meanwhile: perhaps a pairing starts now
+			continue
+		}
+		if err := s.forget(ctx, f.who, f.sl); err != nil {
+			s.log.Warn("an unlinked worker was not let go", zap.String("worker", f.sl.tag),
+				zap.String("error_code", codeOf(err)))
+			continue
+		}
+		s.log.Info("an unlinked worker was let go", zap.String("worker", f.sl.tag))
+	}
+}
+
+// unlinked tells whether sl's worker is up and not paired.
+func (s *Supervisor) unlinked(ctx context.Context, sl *slot) bool {
+	sl.mu.Lock()
+	up := sl.state == stateUp && sl.proc != nil
+	sl.mu.Unlock()
+	if !up {
+		return false
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	c, err := sl.client(cctx)
+	if err != nil {
+		return false
+	}
+	st, err := c.Status(cctx)
+	return err == nil && st.State == account.StateNotPaired
 }
 
 // Close implements account.Manager: every worker gets SIGTERM and, after Config.StopTimeout, SIGKILL.

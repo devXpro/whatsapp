@@ -46,8 +46,9 @@ type slot struct {
 	who vault.Person
 	tag string
 
-	// forgetting is guarded by sup.mu.
+	// forgetting and used (the last Get) are guarded by sup.mu.
 	forgetting bool
+	used       time.Time
 
 	mu       sync.Mutex
 	state    slotState

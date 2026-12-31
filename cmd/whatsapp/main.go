@@ -153,6 +153,7 @@ func serve(ctx context.Context, log *zap.Logger) error {
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 	go svc.Run(runCtx)
+	go sup.Run(runCtx) // lets go of people whose pairing ended without a link, so their worker slot frees
 	if err := sup.StartAll(openCtx); err != nil {
 		return err
 	}

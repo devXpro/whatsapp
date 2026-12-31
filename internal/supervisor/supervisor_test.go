@@ -22,14 +22,19 @@ import (
 
 // --- fakes ---
 
-// testAccount is a trivial Account: connected, Chat echoes the ref, Logout counts (and may block).
+// testAccount is a trivial Account: connected (not paired when unpaired says so), Chat echoes the ref, Logout
+// counts (and may block).
 type testAccount struct {
 	account.Account // not called: anything else panics (and is answered as an internal error)
 	logouts         *atomic.Int32
 	logoutBlock     chan struct{}
+	unpaired        func() bool
 }
 
 func (a *testAccount) Status(context.Context) (account.Status, error) {
+	if a.unpaired != nil && a.unpaired() {
+		return account.Status{State: account.StateNotPaired}, nil
+	}
 	return account.Status{State: account.StateConnected}, nil
 }
 
@@ -185,10 +190,24 @@ type fakeWorld struct {
 	block    chan struct{} // the accounts' Logout blocks on it, when set
 	noReady  atomic.Bool   // workers crash before they are ready
 	ignoreTE atomic.Bool   // workers ignore Terminate (only Kill stops them)
+	unpaired map[vault.Person]bool // these people's accounts are not paired
+}
+
+// setUnpaired makes p's account not paired (or paired again).
+func (w *fakeWorld) setUnpaired(p vault.Person, v bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.unpaired[p] = v
+}
+
+func (w *fakeWorld) isUnpaired(p vault.Person) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.unpaired[p]
 }
 
 func newFakeWorld() *fakeWorld {
-	return &fakeWorld{live: map[vault.Person]int{}, procs: make(chan *fakeProc, 100)}
+	return &fakeWorld{live: map[vault.Person]int{}, procs: make(chan *fakeProc, 100), unpaired: map[vault.Person]bool{}}
 }
 
 type fakeProc struct {
@@ -241,7 +260,8 @@ func (w *fakeWorld) launch(params *account.WorkerParams) (process, error) {
 			return
 		}
 		_ = got
-		_ = ipc.Serve(context.Background(), child, &testAccount{logouts: &w.logouts, logoutBlock: w.block}, nil)
+		_ = ipc.Serve(context.Background(), child, &testAccount{logouts: &w.logouts, logoutBlock: w.block,
+			unpaired: func() bool { return w.isUnpaired(who) }}, nil)
 		if !w.ignoreTE.Load() {
 			p.crash()
 		}
