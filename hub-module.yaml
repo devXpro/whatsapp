@@ -1,0 +1,102 @@
+# yaml-language-server: $schema=<family-hub checkout>/pkg/contract/schema.json
+# The Family Hub manifest (family-hub docs/CONTRACT.md). Check it with
+#   go -C <family-hub checkout> run ./cmd/hubctl module check <this directory>
+contract: 1
+id: whatsapp
+name: WhatsApp
+description: >-
+  Your own WhatsApp in your assistant: read your chats, search them, open photos and files, and send what you said
+  yes to. Each person sees only their own.
+version: "1.0.0"
+http:
+  port: 8080
+  health: /healthz
+  mcp: /mcp
+tools:
+  - name: whatsapp_chats
+    title: Your WhatsApp chats
+    description: Name, kind (person or group), unread count and last message of each chat; filters.
+    access: read
+  - name: whatsapp_read
+    title: Read a WhatsApp chat
+    description: A chat's messages, with replies, forwards and media as references; reading does not mark them read.
+    access: read
+  - name: whatsapp_search
+    title: Search WhatsApp messages
+    description: In one chat or in all of them.
+    access: read
+  - name: whatsapp_media
+    title: Open a WhatsApp photo or file
+    description: A message's photo, sticker or document by its reference, size-capped; images are shrunk.
+    access: read
+  - name: whatsapp_prepare_message
+    title: Prepare a WhatsApp message
+    description: >-
+      A draft into a chat with earlier messages (anyone's, yours included), or a group you are in, with an optional
+      photo or file (a link, a small file, a text file, or a message's media sent again); nothing is sent, and a new chat is
+      never started.
+    access: write
+  - name: whatsapp_send_prepared
+    title: Send a prepared WhatsApp message
+    description: >-
+      Sends a draft the person said yes to, once; the call carries its recipient, text and attachment, and the
+      person's approval of it is the yes, so never set it to "always allow".
+    access: write
+  - name: whatsapp_mark_read
+    title: Mark a WhatsApp chat read
+    description: The senders then see the blue ticks; never set it to "always allow".
+    access: write
+# Each person of the family links their own WhatsApp; nobody sees anyone else's. There is no setup form: the link
+# is made from the tab, with the form "pair" (the code appears in the tab).
+# The module serves DELETE /hub/v1/person/{person}: it unlinks the person's device and forgets them.
+person_delete: true
+# The module answers GET /hub/v1/usage: the bytes it keeps per family, for the superadmin's resources page.
+usage: true
+tab:
+  title:
+    en: WhatsApp
+    ru: WhatsApp
+  icon: message
+forms:
+  pair:
+    title:
+      en: Link WhatsApp
+      ru: Подключить WhatsApp
+    description:
+      en: >-
+        Type the number of your WhatsApp phone. The tab then shows a code: type it in WhatsApp, Linked devices, Link a
+        device, "Link with phone number instead". WhatsApp may restrict accounts of unofficial apps. Messages are
+        kept here for 180 days, encrypted.
+      ru: >-
+        Введите номер телефона с вашим WhatsApp. Во вкладке появится код: введите его в WhatsApp, Связанные
+        устройства, Привязка устройства, «Связать по номеру телефона». WhatsApp может ограничить аккаунты
+        неофициальных приложений. Сообщения хранятся здесь 180 дней, зашифрованными.
+    submit:
+      en: Get the code
+      ru: Получить код
+    fields:
+      - key: phone
+        type: text
+        required: true
+        autocomplete: tel
+        label:
+          en: Phone number, with + and the country code
+          ru: Номер телефона, с + и кодом страны
+storage:
+  database: mongo
+# Documents intent only: the module talks to WhatsApp's servers and media hosts straight (through the family's
+# tunnel when the admin connects one).
+egress:
+  - "*.whatsapp.net"
+  - "*.whatsapp.com"
+  - "*.fbcdn.net"
+# One module process serves everyone (sized for 256 MiB), and each person has a worker process of their own (about
+# 30-60 MB each, bursts bounded below a 160 MiB soft limit): room for 8 workers (supervisor.DefaultMaxWorkers).
+limits:
+  memory: 1536m
+  cpus: 1
+  pids: 512
+# The default when the admin routes the module through a WireGuard tunnel (a home line keeps the account's address
+# stable): while it is down the module's traffic fails, it never leaves by the server's own line.
+tunnel:
+  kill_switch: true

@@ -1,0 +1,89 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"go.uber.org/zap"
+
+	"github.com/devXpro/whatsapp/internal/account"
+)
+
+// tabPlace is where the person connects or reconnects: the module's tab in the hub's apps.
+func (s *Service) tabPlace() string {
+	if s.cfg.Issuer == "" {
+		return "the WhatsApp tab of the Family Hub app"
+	}
+	return "the WhatsApp tab of the Family Hub app or of " + s.cfg.Issuer
+}
+
+func (s *Service) notConnected() error {
+	return &Error{Code: "not_connected", Words: "Your WhatsApp is not connected. Tell the person to open " +
+		s.tabPlace() + " and tap Connect."}
+}
+
+func (s *Service) loggedOut() error {
+	return &Error{Code: "logged_out", Words: "Your WhatsApp was unlinked from this hub (on the phone, in Linked " +
+		"devices, or by WhatsApp after 14 days without the phone online). Tell the person to connect again in " +
+		s.tabPlace() + "."}
+}
+
+func (s *Service) banned(ctx context.Context, a account.Account) error {
+	until := "WhatsApp did not say until when"
+	if a != nil {
+		if st, err := a.Status(ctx); err == nil && !st.BanExpires.IsZero() {
+			until = "it ends " + s.clock(st.BanExpires) + " (Europe/Warsaw)"
+		}
+	}
+	return &Error{Code: "banned", Words: "WhatsApp has temporarily restricted this account (" + until + "). " +
+		"Nothing is sent through the assistant meanwhile; the person can still use WhatsApp on the phone."}
+}
+
+func outdated() error {
+	return &Error{Code: "outdated", Words: "WhatsApp refuses this version of the module, so it is offline until the " +
+		"hub's admin updates it. Nothing is lost on the phone."}
+}
+
+func unavailable() error {
+	return &Error{Code: "unavailable", Words: "WhatsApp is not reachable on the hub right now (the module is " +
+		"connecting or restarting). Try again in a minute."}
+}
+
+func internal() error {
+	return &Error{Code: "internal", Words: "Something went wrong on the hub; try again."}
+}
+
+// refuse turns what a call of a's failed with into the words the person hears. a may be nil (no Account yet). A
+// refusal of the core passes as it is; anything unknown is logged by its kind only.
+func (s *Service) refuse(ctx context.Context, a account.Account, err error) error {
+	var e *Error
+	switch {
+	case errors.As(err, &e):
+		return e
+	case errors.Is(err, account.ErrNotPaired):
+		return s.notConnected()
+	case errors.Is(err, account.ErrLoggedOut):
+		return s.loggedOut()
+	case errors.Is(err, account.ErrBanned):
+		return s.banned(ctx, a)
+	case errors.Is(err, account.ErrOutdated):
+		return outdated()
+	case errors.Is(err, account.ErrUnavailable), errors.Is(err, context.DeadlineExceeded):
+		return unavailable()
+	case errors.Is(err, account.ErrRateLimited):
+		return &Error{Code: "rate_limited", Words: "WhatsApp is limiting this account right now and refused the " +
+			"request. Nothing was done; try again later, and send less."}
+	case errors.Is(err, account.ErrNotAllowed):
+		return &Error{Code: "not_allowed", Words: "WhatsApp messages go only to an existing chat: a person you " +
+			"already have messages with, or a group you are a member of now. Nothing was sent."}
+	case errors.Is(err, account.ErrTooLarge):
+		return &Error{Code: "too_large", Words: fmt.Sprintf("The file is too large: a link's file may have at most "+
+			"%d MB. Nothing was sent.", account.MaxAttachURL>>20)}
+	case errors.Is(err, account.ErrNotFound):
+		return &Error{Code: "not_found", Words: "There is no such chat, message or media among your WhatsApp " +
+			"chats. Take refs from whatsapp_chats, whatsapp_read or whatsapp_search."}
+	}
+	s.log.Warn("a WhatsApp call failed", zap.String("kind", errKind(err)))
+	return internal()
+}

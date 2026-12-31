@@ -1,0 +1,27 @@
+whatsapp, a Family Hub module
+Copyright (c) 2026 Family Hub contributors
+
+The source code of this repository (everything outside vendor/) is under the MIT License (LICENSE).
+
+The built binary, and the container image made from it, is different. It links these libraries, whose sources are in
+vendor/:
+
+  go.mau.fi/libsignal   GNU General Public License, version 3 (vendor/go.mau.fi/libsignal/LICENSE)
+  go.mau.fi/whatsmeow   Mozilla Public License, version 2.0   (vendor/go.mau.fi/whatsmeow/LICENSE)
+  go.mau.fi/util        Mozilla Public License, version 2.0   (vendor/go.mau.fi/util/LICENSE)
+
+Because the binary contains the GPL-3.0 libsignal, the binary as a whole is distributed under the terms of the GNU
+General Public License, version 3. The MIT License of this repository's own code is compatible with that: you may
+use, change and pass on the MIT code under the GPL-3.0 as part of the binary. If you give the binary or the image to
+anyone, you must offer them the complete corresponding source: this repository, with vendor/, at the version the
+binary was built from, is that source.
+
+The MPL-2.0 files of whatsmeow and util stay under the MPL-2.0 (file-level copyleft); this repository does not modify
+them. Their sources are in vendor/ exactly as upstream publishes them, at the commit pinned in go.mod (see
+docs/BUMP.md).
+
+The other vendored libraries (golang.org/x/*, google.golang.org/protobuf, zerolog, zap, coder/websocket and the rest of
+vendor/modules.txt) are used as Go modules under their own licenses, each in its directory under vendor/.
+
+This project is not affiliated with, endorsed by or connected to WhatsApp LLC or Meta Platforms, Inc. "WhatsApp" is a
+trademark of its owner; it is used here only to say which service the module talks to.
