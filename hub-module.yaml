@@ -7,7 +7,7 @@ name: WhatsApp
 description: >-
   Your own WhatsApp in your assistant: read your chats, search them, open photos and files, and send what you said
   yes to. Each person sees only their own.
-version: "1.0.0"
+version: "1.1.0"
 http:
   port: 8080
   health: /healthz
@@ -46,42 +46,76 @@ tools:
     title: Mark a WhatsApp chat read
     description: The senders then see the blue ticks; never set it to "always allow".
     access: write
-# Each person of the family links their own WhatsApp; nobody sees anyone else's. There is no setup form: the link
-# is made from the tab, with the form "pair" (the code appears in the tab).
+# Each person of the family links their own WhatsApp in the hub's Setup (Services → WhatsApp → Setup); nobody sees
+# anyone else's. Two steps: the number of their WhatsApp phone, then the pairing code the module shows, which they
+# type in WhatsApp on that phone. Signing out of the setup unlinks the device and forgets them.
+setup_scope: person
+setup_steps:
+  - id: phone
+    note:
+      en: >-
+        Type the number of your WhatsApp phone. The next step shows a code to type in WhatsApp on that phone.
+        WhatsApp may restrict accounts of unofficial apps. Messages are kept here for 180 days, encrypted, and only
+        you see them.
+      ru: >-
+        Введите номер телефона с вашим WhatsApp. На следующем шаге появится код: его нужно ввести в WhatsApp на этом
+        телефоне. WhatsApp может ограничить аккаунты неофициальных приложений. Сообщения хранятся здесь 180 дней,
+        зашифрованными, и видите их только вы.
+  - id: code
+    note:
+      en: >-
+        On your phone open WhatsApp → Linked devices → Link a device → Link with phone number instead, and type this
+        code. It works for about 3 minutes.
+      ru: >-
+        На телефоне откройте WhatsApp → Связанные устройства → Привязка устройства → Связать по номеру телефона и
+        введите этот код. Он действует около 3 минут.
+setup:
+  - key: phone
+    type: text
+    required: true
+    autocomplete: tel
+    step: phone
+    label:
+      en: Phone number, with + and the country code
+      ru: Номер телефона, с + и кодом страны
+  - key: code
+    type: code
+    step: code
+    label:
+      en: Your code
+      ru: Ваш код
+setup_errors:
+  invalid_phone:
+    en: Type the number with + and the country code, e.g. +44 7700 900 000.
+    ru: Введите номер с + и кодом страны, например +44 7700 900 000.
+  code_expired:
+    en: The code expired before it was typed. Send the number again for a new one.
+    ru: Код истёк, пока его не ввели. Отправьте номер ещё раз, чтобы получить новый.
+  too_many_codes:
+    en: Too many codes were asked for in the last hour. Try again later.
+    ru: За последний час запрошено слишком много кодов. Попробуйте позже.
+  rate_limited:
+    en: WhatsApp asks to wait before another code. Try again later.
+    ru: WhatsApp просит подождать перед новым кодом. Попробуйте позже.
+  banned:
+    en: WhatsApp has restricted this account for now. Try again later.
+    ru: WhatsApp пока ограничил этот аккаунт. Попробуйте позже.
+  outdated:
+    en: WhatsApp refuses this version of the module; the hub's admin has to update it.
+    ru: WhatsApp не принимает эту версию модуля; админ хаба должен её обновить.
+  logged_out:
+    en: Your phone unlinked this device, or it was offline for 14 days. Link it again.
+    ru: Телефон отвязал это устройство, или оно было офлайн 14 дней. Подключите снова.
+  unavailable:
+    en: WhatsApp is not reachable on the hub right now. Try again in a minute.
+    ru: WhatsApp на хабе сейчас недоступен. Попробуйте через минуту.
+  failed:
+    en: Something went wrong. Try again.
+    ru: Что-то пошло не так. Попробуйте ещё раз.
 # The module serves DELETE /hub/v1/person/{person}: it unlinks the person's device and forgets them.
 person_delete: true
 # The module answers GET /hub/v1/usage: the bytes it keeps per family, for the superadmin's resources page.
 usage: true
-tab:
-  title:
-    en: WhatsApp
-    ru: WhatsApp
-  icon: message
-forms:
-  pair:
-    title:
-      en: Link WhatsApp
-      ru: Подключить WhatsApp
-    description:
-      en: >-
-        Type the number of your WhatsApp phone. The tab then shows a code: type it in WhatsApp, Linked devices, Link a
-        device, "Link with phone number instead". WhatsApp may restrict accounts of unofficial apps. Messages are
-        kept here for 180 days, encrypted.
-      ru: >-
-        Введите номер телефона с вашим WhatsApp. Во вкладке появится код: введите его в WhatsApp, Связанные
-        устройства, Привязка устройства, «Связать по номеру телефона». WhatsApp может ограничить аккаунты
-        неофициальных приложений. Сообщения хранятся здесь 180 дней, зашифрованными.
-    submit:
-      en: Get the code
-      ru: Получить код
-    fields:
-      - key: phone
-        type: text
-        required: true
-        autocomplete: tel
-        label:
-          en: Phone number, with + and the country code
-          ru: Номер телефона, с + и кодом страны
 storage:
   database: mongo
 # Documents intent only: the module talks to WhatsApp's servers and media hosts straight (through the family's

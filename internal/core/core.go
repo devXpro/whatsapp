@@ -1,10 +1,11 @@
 // Package core is the module's logic in the main process: the MCP tools over a person's WhatsApp, the drafts and
-// the send guard, the module's tab with its pairing form, the hub's status, and the erasure of a person or a family.
+// the send guard, the person's setup in the hub (linking by a pairing code), the hub's status, and the erasure of a
+// person or a family.
 //
 // Each person reaches only their own WhatsApp: everything is keyed by the verified identity of the request (account
 // and person), never by a parameter. A person's WhatsApp is an account.Account behind the account.Manager (the
 // person's worker process); this package never sees a WhatsApp key or the store of messages. What it keeps in memory
-// only: the drafts (DraftTTL) and the pairing guard. What it stores: the number of sends per person per Warsaw day
+// only: the drafts (DraftTTL), the pairing guard and when the last pairing code runs out. What it stores: the number of sends per person per Warsaw day
 // (Store), so the send cap (a rolling 24 hours) and the gap between sends hold across restarts.
 //
 // Nothing personal is logged: no text, name, number, chat ref, pairing code, and no error string of an Account (an
@@ -57,7 +58,7 @@ type Error struct {
 func (e *Error) Error() string { return e.Code + ": " + e.Words }
 
 // Peeker is an optional extension of account.Manager: the Account of a person only when they have one already, so
-// that looking (the hub's status, the tab, a tool) never makes a data key or starts a worker for someone who never
+// that looking (the hub's status, the setup, a tool) never makes a data key or starts a worker for someone who never
 // connected. Without it the Service uses Get.
 type Peeker interface {
 	Peek(ctx context.Context, acc, sub string) (account.Account, bool, error)
@@ -74,7 +75,7 @@ type Config struct {
 	Manager account.Manager
 	Store   Store
 	Log     *zap.Logger
-	// Issuer is the hub's URL ($HUB_ISSUER), named in the answers that send the person to the module's tab.
+	// Issuer is the hub's URL ($HUB_ISSUER), named in the answers that send the person to the hub's Setup.
 	Issuer string
 	Now    func() time.Time
 
@@ -104,6 +105,8 @@ type person struct {
 	mu       sync.Mutex
 	drafts   map[string]*draft
 	pairings []time.Time // pairing codes asked in the last hour
+	// codeUntil is when the last pairing code shown runs out: past it, the setup says the code expired.
+	codeUntil time.Time
 }
 
 // New returns a Service.

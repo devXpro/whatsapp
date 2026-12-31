@@ -412,7 +412,7 @@ func (s *Service) guard(ctx context.Context, a account.Account) error {
 		return s.notConnected()
 	case account.StatePairing:
 		return &Error{Code: "pairing", Words: "Your WhatsApp is being linked right now: finish it on the phone with " +
-			"the code shown in " + s.tabPlace() + ", then try again."}
+			"the code shown in " + s.setupPlace() + ", then try again."}
 	case account.StateLoggedOut:
 		return s.loggedOut()
 	case account.StateBanned:

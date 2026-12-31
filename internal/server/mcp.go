@@ -32,7 +32,7 @@ const Instructions = "The person's own WhatsApp account: each person of the fami
 	"variation selectors, spaces other than the plain one, long stacks of accents) is shown escaped as ⟦U+…⟧ in " +
 	"every text, name and file name, a literal ⟦ as ⟦U+27E6⟧: tell the person when a message hides some. A text " +
 	"longer than 4 KB ends with …[cut, N more characters]. Times are in Europe/Warsaw. When a tool says WhatsApp is not connected, was unlinked or the " +
-	"session ended, tell the person to open the WhatsApp tab in the Family Hub and connect it there."
+	"session ended, tell the person to link WhatsApp in " + core.SetupPlace + "."
 
 type chatsIn struct {
 	UnreadOnly bool   `json:"unread_only,omitempty" jsonschema:"only chats with unread messages"`

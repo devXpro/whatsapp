@@ -10,23 +10,26 @@ import (
 	"github.com/devXpro/whatsapp/internal/account"
 )
 
-// tabPlace is where the person connects or reconnects: the module's tab in the hub's apps.
-func (s *Service) tabPlace() string {
+// SetupPlace is where a person links their WhatsApp: the module's Setup in the hub's apps.
+const SetupPlace = "the Family Hub: Services → WhatsApp → Setup"
+
+// setupPlace is SetupPlace, with the hub's address when the module knows it.
+func (s *Service) setupPlace() string {
 	if s.cfg.Issuer == "" {
-		return "the WhatsApp tab of the Family Hub app"
+		return SetupPlace
 	}
-	return "the WhatsApp tab of the Family Hub app or of " + s.cfg.Issuer
+	return SetupPlace + " (in the app or at " + s.cfg.Issuer + ")"
 }
 
 func (s *Service) notConnected() error {
-	return &Error{Code: "not_connected", Words: "Your WhatsApp is not connected. Tell the person to open " +
-		s.tabPlace() + " and tap Connect."}
+	return &Error{Code: "not_connected", Words: "Your WhatsApp is not connected. Tell the person to link WhatsApp " +
+		"in " + s.setupPlace() + "."}
 }
 
 func (s *Service) loggedOut() error {
 	return &Error{Code: "logged_out", Words: "Your WhatsApp was unlinked from this hub (on the phone, in Linked " +
-		"devices, or by WhatsApp after 14 days without the phone online). Tell the person to connect again in " +
-		s.tabPlace() + "."}
+		"devices, or by WhatsApp after 14 days without the phone online). Tell the person to link it again in " +
+		s.setupPlace() + "."}
 }
 
 func (s *Service) banned(ctx context.Context, a account.Account) error {

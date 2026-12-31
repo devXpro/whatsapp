@@ -1,6 +1,6 @@
 package core_test
 
-// Tests of the security review's core findings that F4 owns (the pre-release security review: I4, I5).
+// Tests of the security review's core findings that F4 owns (the pre-release security review: I4).
 
 import (
 	"testing"
@@ -32,27 +32,4 @@ func TestSecurityCodeChangeIsShown(t *testing.T) {
 	assert.NotContains(t, out, "security_code")
 	draft, _ = w.prepare(core.Draft{Chat: bob, Text: "hi"})
 	assert.NotContains(t, draft, "security code")
-}
-
-// SR-I5: the tab's page names the linked number's last digits, so a link of a number not the person's stands out.
-func TestPageShowsTheLinkedNumbersTail(t *testing.T) {
-	w := newWorld(t)
-	a := w.account()
-	st, err := a.Status(w.ctx())
-	require.NoError(t, err)
-	facts := func(lang string) map[string]string {
-		out := map[string]string{}
-		for _, f := range w.page(lang).Blocks[0].Facts {
-			out[f.Label] = f.Value
-		}
-		return out
-	}
-	assert.NotContains(t, facts("en"), "Number", "no tail, no fact")
-	st.PhoneTail = "123"
-	a.SetStatus(st)
-	assert.Equal(t, "ends in 123", facts("en")["Number"])
-	assert.Equal(t, "заканчивается на 123", facts("ru")["Номер"])
-	st.PhoneTail = "1<b>"
-	a.SetStatus(st)
-	assert.NotContains(t, facts("en"), "Number", "only digits are shown")
 }

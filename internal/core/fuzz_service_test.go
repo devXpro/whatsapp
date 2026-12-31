@@ -9,8 +9,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/devXpro/family-hub/pkg/contract"
-
 	"github.com/devXpro/whatsapp/internal/account"
 	"github.com/devXpro/whatsapp/internal/core"
 )
@@ -197,28 +195,27 @@ func FuzzReadTools(f *testing.F) {
 	})
 }
 
-// FuzzTabForms: the pairing form takes any values; a refusal is a refusal, nothing panics, and the person's number
-// is only ever passed on in international form.
-func FuzzTabForms(f *testing.F) {
-	f.Add("pair", "phone", "+44 7700 900 000", "whatsapp", "whatsapp", "connect", "en")
-	f.Add("pair", "phone", "", "", "", "", "ru-RU,ru;q=0.9")
-	f.Add("../x", "other", "\x00", "s", "r", "disconnect", "")
-	f.Fuzz(func(t *testing.T, form, key, value, section, row, action, lang string) {
+// FuzzSetup: the setup takes any values in any state; a refusal is a refusal, nothing panics, every answer keeps the
+// contract's rules, and the person's number is only ever passed on in international form.
+func FuzzSetup(f *testing.F) {
+	f.Add("phone", "+44 7700 900 000", uint8(0))
+	f.Add("phone", "", uint8(1))
+	f.Add("code", "ABCD-EFGH", uint8(2))
+	f.Add("other", "\x00", uint8(3))
+	f.Fuzz(func(t *testing.T, key, value string, state uint8) {
 		w := newWorld(t)
-		w.account()
+		a := w.mgr.Account(acc, sub)
+		states := []account.State{account.StateNotPaired, account.StateConnected, account.StateLoggedOut,
+			account.StateBanned}
+		a.SetStatus(account.Status{State: states[int(state)%len(states)]})
 		ctx := context.Background()
-		_, _ = w.svc.Form(ctx, w.c, lang, form, tabAction(section, row, action))
-		_, _ = w.svc.FormSubmit(ctx, w.c, lang, form, formRequest(section, row, action, map[string]string{key: value}))
-		_, _ = w.svc.TabAction(ctx, w.c, lang, tabAction(section, row, action))
-		_, _ = w.svc.Page(ctx, w.c, lang, section, row)
-		_ = w.svc.Tab(ctx, w.c, lang)
+		st, err := w.svc.PutSetup(ctx, w.c, map[string]string{key: value})
+		if err == nil {
+			w.checked(st)
+		}
+		w.checked(w.svc.Setup(ctx, w.c))
+		if p := a.PairedPhone(); p != "" && !strings.HasPrefix(p, "+") {
+			t.Fatalf("a number went on as typed")
+		}
 	})
-}
-
-func tabAction(section, row, action string) contract.TabActionRequest {
-	return contract.TabActionRequest{Section: section, Row: row, Action: action}
-}
-
-func formRequest(section, row, action string, values map[string]string) contract.FormRequest {
-	return contract.FormRequest{Section: section, Row: row, Action: action, Values: values}
 }

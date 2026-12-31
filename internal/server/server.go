@@ -1,5 +1,5 @@
-// Package server is the module's HTTP face: health, the hub's /hub/v1 endpoints (status, setup, delete, person
-// delete, usage, the tab with its page and actions, the form "pair") and the MCP tools. Every door but health checks
+// Package server is the module's HTTP face: health, the hub's /hub/v1 endpoints (status, the person's setup, delete,
+// person delete, usage) and the MCP tools. Every door but health checks
 // the hub's signed identity before anything is routed (family-hub docs/CONTRACT.md); the person is only ever the
 // identity's own sub, so a person reaches only their own WhatsApp.
 package server
@@ -23,10 +23,8 @@ import (
 const (
 	// maxPerson bounds a person id in the path.
 	maxPerson = 256
-	// maxHubBody bounds the body of a setup PUT and of a tab action.
+	// maxHubBody bounds the body of a setup PUT.
 	maxHubBody = 8 << 10
-	// maxFormBody bounds the body of a form: one value of at most contract.FormMaxValueBytes, escaped.
-	maxFormBody = 64 << 10
 )
 
 // Config is what the handler needs.
@@ -69,14 +67,6 @@ func New(cfg Config) http.Handler {
 	mux.Handle("DELETE "+contract.PathAccount, v.Middleware(contract.ScopeDelete)(http.HandlerFunc(s.deleteAccount)))
 	mux.Handle("DELETE "+contract.PathPerson, v.Middleware(contract.ScopeDelete)(http.HandlerFunc(s.deletePerson)))
 	mux.Handle("GET "+contract.PathUsage, v.Middleware(contract.ScopeUsage)(http.HandlerFunc(s.serveUsage)))
-
-	tab := func(h http.HandlerFunc) http.Handler { return v.Middleware(contract.ScopeTab)(h) }
-	mux.Handle("GET "+contract.PathTab, tab(s.tab))
-	mux.Handle("GET "+contract.PathTabPage, tab(s.tabPage))
-	mux.Handle("POST "+contract.PathTabAction, tab(s.tabAction))
-	form := func(h http.HandlerFunc) http.Handler { return v.Middleware(contract.ScopeForm)(h) }
-	mux.Handle("GET "+contract.PathForm, form(s.form))
-	mux.Handle("POST "+contract.PathForm, form(s.formSubmit))
 	return recovered(s.log, mux)
 }
 
@@ -121,19 +111,32 @@ func (s *server) status(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.svc.Status(ctx, c))
 }
 
-// setup: the module has no setup fields (the link is made in the tab). A PUT with values names keys that do not
-// exist: 400.
+// setup is the person's own setup: linking their WhatsApp by a pairing code (core.Service.Setup, PutSetup). A PUT
+// with a key that is not the phone is a 400; the values are never logged.
 func (s *server) setup(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodPut {
-		var req contract.SetupRequest
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxHubBody))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&req); err != nil || len(req.Values) > 0 {
-			invalid(w, "this module has no setup fields")
-			return
-		}
+	c, ok := caller(r.Context())
+	if !ok {
+		invalid(w, "no person")
+		return
 	}
-	writeJSON(w, http.StatusOK, contract.SetupState{Fields: map[string]bool{}, Configured: true})
+	if r.Method != http.MethodPut {
+		writeJSON(w, http.StatusOK, s.svc.Setup(r.Context(), c))
+		return
+	}
+	var req contract.SetupRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxHubBody))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		invalid(w, "The request is not a setup.")
+		return
+	}
+	st, err := s.svc.PutSetup(r.Context(), c, req.Values)
+	var refusal *core.SetupRefusal
+	if errors.As(err, &refusal) {
+		invalid(w, refusal.Message)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
 }
 
 func (s *server) deleteAccount(w http.ResponseWriter, r *http.Request) {
@@ -166,114 +169,6 @@ func (s *server) deletePerson(w http.ResponseWriter, r *http.Request) {
 	}
 	s.log.Info("person deleted")
 	w.WriteHeader(http.StatusNoContent)
-}
-
-// tab answers the person's tab in the language of Accept-Language.
-func (s *server) tab(w http.ResponseWriter, r *http.Request) {
-	c, ok := caller(r.Context())
-	if !ok {
-		invalid(w, "no person")
-		return
-	}
-	writeJSON(w, http.StatusOK, s.svc.Tab(r.Context(), c, r.Header.Get("Accept-Language")))
-}
-
-// tabPage answers the page of the person's row, or 404 gone for any other row.
-func (s *server) tabPage(w http.ResponseWriter, r *http.Request) {
-	c, ok := caller(r.Context())
-	if !ok {
-		invalid(w, "no person")
-		return
-	}
-	q := r.URL.Query()
-	page, err := s.svc.Page(r.Context(), c, r.Header.Get("Accept-Language"), q.Get("section"), q.Get("row"))
-	if !s.tabFailed(w, err) {
-		writeJSON(w, http.StatusOK, page)
-	}
-}
-
-// tabAction runs an action of the person's row: 200 with the tab as it is now, or a 4xx with a sentence the hub
-// shows.
-func (s *server) tabAction(w http.ResponseWriter, r *http.Request) {
-	c, ok := caller(r.Context())
-	if !ok {
-		invalid(w, "no person")
-		return
-	}
-	var req contract.TabActionRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxHubBody)).Decode(&req); err != nil {
-		invalid(w, "The request is not a tab action.")
-		return
-	}
-	res, err := s.svc.TabAction(r.Context(), c, r.Header.Get("Accept-Language"), req)
-	if !s.tabFailed(w, err) {
-		writeJSON(w, http.StatusOK, res)
-	}
-}
-
-// tabFailed answers err, if there is one: a refusal with its status, anything else as an internal error.
-func (s *server) tabFailed(w http.ResponseWriter, err error) bool {
-	var refusal *core.TabRefusal
-	switch {
-	case err == nil:
-		return false
-	case errors.As(err, &refusal):
-		writeJSON(w, refusal.Status, hubError{Error: refusal.Code, Message: refusal.Message})
-	default:
-		s.log.Error("a tab call failed", zap.String("kind", kind(err)))
-		writeJSON(w, http.StatusInternalServerError, hubError{Error: "internal", Message: "Something went wrong."})
-	}
-	return true
-}
-
-// form answers what a form needs now. The action that opened it is in the query: section, row and action.
-func (s *server) form(w http.ResponseWriter, r *http.Request) {
-	c, ok := caller(r.Context())
-	if !ok {
-		invalid(w, "no person")
-		return
-	}
-	q := r.URL.Query()
-	st, err := s.svc.Form(r.Context(), c, r.Header.Get("Accept-Language"), r.PathValue("form"),
-		contract.TabActionRequest{Section: q.Get("section"), Row: q.Get("row"), Action: q.Get("action")})
-	if !s.formFailed(w, err) {
-		writeJSON(w, http.StatusOK, st)
-	}
-}
-
-// formSubmit takes the values of a form: 200 with the tab as it is now, or a 4xx with a sentence the hub shows and,
-// when it is about one field, its key. Nothing of the values is logged.
-func (s *server) formSubmit(w http.ResponseWriter, r *http.Request) {
-	c, ok := caller(r.Context())
-	if !ok {
-		invalid(w, "no person")
-		return
-	}
-	var req contract.FormRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxFormBody)).Decode(&req); err != nil {
-		invalid(w, "The request is not a form.")
-		return
-	}
-	res, err := s.svc.FormSubmit(r.Context(), c, r.Header.Get("Accept-Language"), r.PathValue("form"), req)
-	if !s.formFailed(w, err) {
-		writeJSON(w, http.StatusOK, res)
-	}
-}
-
-// formFailed answers err, if there is one: a refusal as a contract.FormRefusal, anything else as an internal error.
-func (s *server) formFailed(w http.ResponseWriter, err error) bool {
-	var refusal *core.FormRefusal
-	switch {
-	case err == nil:
-		return false
-	case errors.As(err, &refusal):
-		writeJSON(w, refusal.Status, contract.FormRefusal{Error: refusal.Code, Message: refusal.Message,
-			Field: refusal.Field})
-	default:
-		s.log.Error("a form call failed", zap.String("kind", kind(err)))
-		writeJSON(w, http.StatusInternalServerError, hubError{Error: "internal", Message: "Something went wrong."})
-	}
-	return true
 }
 
 // kind names an error for a log line without its words (they could hold what a worker saw).

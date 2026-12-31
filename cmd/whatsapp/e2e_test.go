@@ -44,7 +44,7 @@ func TestMain(m *testing.M) { os.Exit(testmongo.Main(m)) }
 const (
 	e2eIssuer = "https://hub.example.org"
 	e2eAcc    = "acc_e2e"
-	// ownPhone is the number the person types in the pairing form: a marker too.
+	// ownPhone is the number the person types at the setup's first step: a marker too.
 	ownPhone = "+447700900333"
 )
 
@@ -77,6 +77,7 @@ type stack struct {
 	exited  chan struct{}
 	logs    *syncBuffer // the stdout and stderr of the module: its own lines and every worker's
 	answers *syncBuffer // every HTTP answer body
+	setups  *syncBuffer // the bodies of the setup's answers among them
 	workers map[int]bool
 }
 
@@ -104,7 +105,7 @@ func startStack(t *testing.T, bin string) *stack {
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 	s := &stack{t: t, signer: contract.NewSigner(key), kek: vault.NewDataKey(), logs: &syncBuffer{},
-		answers: &syncBuffer{}, workers: map[int]bool{}, exited: make(chan struct{})}
+		answers: &syncBuffer{}, setups: &syncBuffer{}, workers: map[int]bool{}, exited: make(chan struct{})}
 
 	u, err := url.Parse(testmongo.URL())
 	require.NoError(t, err)
@@ -319,25 +320,33 @@ func (s *stack) status(sub string) contract.Status {
 	return st
 }
 
-// pair links person sub through the tab's form and answers the code the module showed.
+// setup is a setup call of person sub (a PUT when values is not nil), which must answer 200.
+func (s *stack) setup(sub string, values map[string]string) contract.SetupState {
+	s.t.Helper()
+	method, body := http.MethodGet, any(nil)
+	if values != nil {
+		method, body = http.MethodPut, contract.SetupRequest{Values: values}
+	}
+	code, out := s.do(sub, contract.ScopeSetup, method, contract.PathSetup, body)
+	require.Equal(s.t, http.StatusOK, code, string(out))
+	_, _ = s.setups.Write(append(out, '\n'))
+	var st contract.SetupState
+	require.NoError(s.t, json.Unmarshal(out, &st))
+	return st
+}
+
+// pair links person sub through the hub's Setup, as the apps do: the number, the code shown at the step "code",
+// read again until the phone accepts it. It answers the code the module showed.
 func (s *stack) pair(sub string) string {
 	s.t.Helper()
-	q := "?section=whatsapp&row=account&action=connect"
-	code, out := s.do(sub, contract.ScopeForm, http.MethodGet, contract.FormPath(core.FormPair)+q, nil)
-	require.Equal(s.t, http.StatusOK, code, string(out))
-	req := contract.FormRequest{Values: map[string]string{core.FieldPhone: ownPhone}, Section: "whatsapp",
-		Row: "account", Action: "connect"}
-	code, out = s.do(sub, contract.ScopeForm, http.MethodPost, contract.FormPath(core.FormPair), req)
-	require.Equal(s.t, http.StatusOK, code, string(out))
-	res, err := contract.ParseTabActionResult(out)
-	require.NoError(s.t, err)
-	code, out = s.do(sub, contract.ScopeTab, http.MethodGet, contract.PathTabPage+"?section=whatsapp&row=account", nil)
-	require.Equal(s.t, http.StatusOK, code, string(out))
-	page, err := contract.ParseTabPage(out)
-	require.NoError(s.t, err)
-	require.NotEmpty(s.t, page.Blocks)
-	pairCode := page.Blocks[0].Caption
-	require.Contains(s.t, res.Toast, pairCode, "the code is shown")
+	st := s.setup(sub, map[string]string{core.FieldPhone: ownPhone})
+	require.Equal(s.t, core.StepCode, st.Step, st.Error)
+	pairCode := st.Codes[core.FieldCode]
+	require.True(s.t, contract.ValidSetupCode(pairCode), "a code the hub shows")
+	s.eventually(30*time.Second, sub+" linked", func() bool { return s.setup(sub, map[string]string{}).Configured })
+	st = s.setup(sub, nil)
+	require.True(s.t, st.Configured)
+	require.Empty(s.t, st.Codes)
 	s.connected(sub)
 	return pairCode
 }
@@ -412,7 +421,7 @@ func TestProductionBuildHasNoFake(t *testing.T) {
 }
 
 // TestEndToEnd drives the real binary as the hub would: real worker processes (serving internal/e2efake), the real
-// core, server, supervisor, IPC, vault and Mongo. Every tool, attachments, the tab's pairing, status, a worker
+// core, server, supervisor, IPC, vault and Mongo. Every tool, attachments, linking in the setup, status, a worker
 // crash, usage, person and account delete, a graceful stop, and the marker check over all of it.
 func TestEndToEnd(t *testing.T) {
 	s := startStack(t, buildE2E(t))
@@ -420,15 +429,18 @@ func TestEndToEnd(t *testing.T) {
 	// Looking makes nothing for a person who never connected: no key, no worker.
 	st := s.status("per_a")
 	assert.False(t, st.Configured)
-	code, _ := s.do("per_a", contract.ScopeTab, http.MethodGet, contract.PathTab, nil)
-	require.Equal(t, http.StatusOK, code)
+	first := s.setup("per_a", nil)
+	assert.Equal(t, core.StepPhone, first.Step)
+	assert.False(t, first.Configured)
+	assert.Equal(t, core.StepPhone, s.setup("per_a", map[string]string{}).Step)
+	assert.Equal(t, core.SetupInvalidPhone, s.setup("per_a", map[string]string{core.FieldPhone: "12"}).Error)
 	res, text := tool(t, s.mcp("per_a"), "whatsapp_chats", nil)
 	require.True(t, res.IsError)
 	assert.Contains(t, text, "not connected")
 	assert.Zero(t, s.docsOf(""), "no key was made by looking")
 	assert.Empty(t, s.collectWorkers())
 
-	// Pairing from the tab starts the person's worker; the phone accepts the code.
+	// Linking in the setup starts the person's worker; the phone accepts the code.
 	pairCode := s.pair("per_a")
 	assert.True(t, s.status("per_a").Configured)
 	workers := s.collectWorkers()
@@ -488,6 +500,16 @@ func TestEndToEnd(t *testing.T) {
 	s.pair("per_b")
 	require.Len(t, s.collectWorkers(), 2)
 
+	// Signing out in the setup (the disconnect): the device is unlinked, the worker stops, nothing of the person stays.
+	s.pair("per_d")
+	require.Len(t, s.collectWorkers(), 3)
+	signedOut := s.setup("per_d", map[string]string{core.FieldPhone: ""})
+	assert.False(t, signedOut.Configured)
+	assert.Equal(t, core.StepPhone, signedOut.Step)
+	s.eventually(10*time.Second, "the signed-out worker exits", func() bool { return len(s.collectWorkers()) == 2 })
+	assert.Zero(t, s.docsOf("per_d"), "nothing of the signed-out person is left")
+	assert.False(t, s.status("per_d").Configured)
+
 	// Usage: every document carries a plain acc, and the account's bytes are reported.
 	for coll, docs := range s.rawDocs() {
 		for _, d := range docs {
@@ -540,9 +562,13 @@ func TestEndToEnd(t *testing.T) {
 	}
 	assert.NotContains(t, s.answers.String(), string(key))
 	assert.NotContains(t, s.answers.String(), base64.StdEncoding.EncodeToString(key))
+	// The code is shown in the setup's answers and in no other.
+	require.Contains(t, s.setups.String(), pairCode)
+	assert.Equal(t, strings.Count(s.setups.String(), pairCode), strings.Count(s.answers.String(), pairCode))
+	assert.NotContains(t, s.setups.String(), ownPhone, "the number is never echoed")
 	// The answers that are not about the chats carry none of their content.
 	for _, c := range []struct{ scope, path string }{{contract.ScopeStatus, contract.PathStatus},
-		{contract.ScopeTab, contract.PathTab}, {contract.ScopeUsage, contract.PathUsage}} {
+		{contract.ScopeSetup, contract.PathSetup}, {contract.ScopeUsage, contract.PathUsage}} {
 		_, out := s.do("per_a", c.scope, http.MethodGet, c.path, nil)
 		for _, m := range []string{e2efake.Phone, e2efake.Chat, e2efake.Name, e2efake.Text, e2efake.FileName} {
 			assert.NotContains(t, string(out), m, c.path)

@@ -46,7 +46,7 @@ const (
 	defaultListen = ":8080"
 	// defaultDatabase is the database when the URL names none.
 	defaultDatabase = "whatsapp"
-	// retention is how long messages are kept (the tab and the pairing form say 180 days).
+	// retention is how long messages are kept (the setup's first step says 180 days).
 	retention = 180 * 24 * time.Hour
 	// shutdownTimeout bounds the HTTP drain and, separately, the stop of the workers.
 	shutdownTimeout = 20 * time.Second

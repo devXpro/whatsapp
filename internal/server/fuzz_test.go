@@ -78,11 +78,6 @@ var hubRoutes = []struct{ method, path, scope string }{
 	{http.MethodDelete, "/hub/v1/account", contract.ScopeDelete},
 	{http.MethodDelete, "/hub/v1/person/per_a", contract.ScopeDelete},
 	{http.MethodGet, contract.PathUsage, contract.ScopeUsage},
-	{http.MethodGet, contract.PathTab, contract.ScopeTab},
-	{http.MethodGet, contract.PathTabPage, contract.ScopeTab},
-	{http.MethodPost, contract.PathTabAction, contract.ScopeTab},
-	{http.MethodGet, contract.FormPath(core.FormPair), contract.ScopeForm},
-	{http.MethodPost, contract.FormPath(core.FormPair), contract.ScopeForm},
 	{http.MethodPost, "/mcp", contract.ScopeMCP},
 }
 
@@ -126,12 +121,13 @@ func FuzzIdentityHeader(f *testing.F) {
 func FuzzSignedRequests(f *testing.F) {
 	r := newHubRig(f)
 	for i := range hubRoutes {
-		f.Add(uint8(i), "per_a", "?section=whatsapp&row=account", []byte(`{}`), "en")
+		f.Add(uint8(i), "per_a", "?x=1", []byte(`{}`), "en")
 	}
-	f.Add(uint8(8), "per_a", "", []byte(`{"section":"whatsapp","row":"account","action":"disconnect"}`), "ru")
-	f.Add(uint8(10), "per_a", "", []byte(`{"values":{"phone":"+44 7700 900 000"},"section":"whatsapp","row":"account","action":"connect"}`), "en")
+	f.Add(uint8(2), "per_a", "", []byte(`{"values":{"phone":"+44 7700 900 000"}}`), "en")
+	f.Add(uint8(2), "per_a", "", []byte(`{"values":{"phone":""}}`), "ru")
+	f.Add(uint8(2), "per_a", "", []byte(`{"values":{"code":"ABCD-EFGH"}}`), "")
 	f.Add(uint8(2), "per_a", "", []byte(`{"values":{"x":1}}`), "")
-	f.Add(uint8(11), "per_a", "", []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`), "")
+	f.Add(uint8(6), "per_a", "", []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`), "")
 	f.Fuzz(func(t *testing.T, route uint8, sub, query string, body []byte, lang string) {
 		rt := hubRoutes[int(route)%len(hubRoutes)]
 		if sub == "" {

@@ -189,8 +189,8 @@ func TestToolsInEveryState(t *testing.T) {
 		// onlineCode is the refusal of the tools that need the connection when reads work.
 		onlineCode string
 	}{
-		{"never connected", func(*world) {}, "not_connected", "WhatsApp tab", ""},
-		{"not paired", func(w *world) { w.mgr.Account(acc, sub) }, "not_connected", "Connect", ""},
+		{"never connected", func(*world) {}, "not_connected", "Services → WhatsApp → Setup", ""},
+		{"not paired", func(w *world) { w.mgr.Account(acc, sub) }, "not_connected", "https://hub.example.org", ""},
 		{"pairing", func(w *world) {
 			_, err := w.mgr.Account(acc, sub).StartPairing(w.ctx(), "+447700900222")
 			require.NoError(w.t, err)
@@ -199,7 +199,7 @@ func TestToolsInEveryState(t *testing.T) {
 			a := w.account()
 			w.family(a)
 			a.SetStatus(account.Status{State: account.StateLoggedOut, Since: w.clock.now()})
-		}, "logged_out", "connect again", ""},
+		}, "logged_out", "link it again", ""},
 		{"banned", func(w *world) {
 			a := w.account()
 			w.family(a)
