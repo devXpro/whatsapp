@@ -273,7 +273,7 @@ func TestSetupInEveryState(t *testing.T) {
 		pairs  bool // a number at this point asks for a code
 	}{
 		{"connecting", account.Status{State: account.StateConnecting}, linked(""),
-			contract.Status{Configured: true, Detail: "connecting"}, false},
+			contract.Status{Configured: true, Healthy: true, Detail: "connecting"}, false},
 		{"syncing", account.Status{State: account.StateConnected, Syncing: true}, linked(""),
 			contract.Status{Configured: true, Healthy: true}, false},
 		{"logged out", account.Status{State: account.StateLoggedOut, Detail: "phone"}, unlinked(core.SetupLoggedOut),

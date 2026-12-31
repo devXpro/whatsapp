@@ -278,7 +278,7 @@ func (s *Service) look(ctx context.Context, c Caller) view {
 }
 
 // Status is the hub's status of the person who looks (sub is the viewer): configured once they linked a device,
-// healthy while it is connected. Detail is a state code, never personal data. It never makes an Account.
+// healthy while it is connected or (re)connecting. Detail is a state code, never personal data. It never makes an Account.
 func (s *Service) Status(ctx context.Context, c Caller) contract.Status {
 	if err := s.st.Ping(ctx); err != nil {
 		return contract.Status{Detail: "the database does not answer"}
@@ -292,6 +292,8 @@ func (s *Service) Status(ctx context.Context, c Caller) contract.Status {
 		return contract.Status{Detail: string(v.st.State)}
 	case v.st.State == account.StateConnected:
 		return contract.Status{Configured: true, Healthy: true}
+	case v.st.State == account.StateConnecting: // every reconnect passes through it: no flapping card
+		return contract.Status{Configured: true, Healthy: true, Detail: "connecting"}
 	}
 	return contract.Status{Configured: true, Detail: string(v.st.State)}
 }
