@@ -24,7 +24,7 @@ that holds a key, a contact or a message is sealed.
 | contacts, the chat list, chat settings | sealed the same way |
 | messages (text, sender, time, reply and forward references, media metadata) | sealed; kept **180 days**, a TTL index on a plain `expires_at` removes them; texts and captions at most 16 KiB, names and file names 1 KiB, control characters other than newline and tab dropped |
 | whose account the stored chats are | an HMAC of the linked account's own JID; a link of another number wipes the chats and messages before it stores anything |
-| state, timestamps, counters (including the day's send count) | plain |
+| state, timestamps, counters (the times of the sends of the last 24 hours and of the pairing codes of the last hour) | plain; signing out keeps the two counters (so neither cap restarts with a new link), a person or account delete drops them, and a TTL removes them after their window |
 
 Never kept: the pairing code, the QR string, a phone number in clear, drafts, downloaded media (fetched on request,
 size-capped, returned, dropped). The pairing code lives in the RAM of the person's worker until it is typed or runs out
@@ -35,7 +35,12 @@ audits, caches or stores); the number typed at the setup's first step is passed 
 Keys exist in clear only in the RAM of the person's worker process, handed over by the module at its start over a
 private socket, never through arguments or the environment. Deleting a person unlinks the device in WhatsApp (best
 effort), stops the worker, and then the module's main process deletes every record of the person by its plain
-`acc`/`sub` (no key needed, so this holds for a person whose worker is down too) before it drops the wrapped key.
+`acc`/`sub` (no key needed, so this holds for a person whose worker is down too) before it drops the wrapped key. A
+sign-out or a delete runs to its end (bounded, about 100 s) even when the request that asked for it ends first. A
+person whose pairing ended without a link (the code expired or was never typed) holds no device and no chats: about
+a minute later the module drops their key and stops their worker, so abandoned codes cannot fill the 8 worker places.
+A person whose phone ended the link keeps the chats of that link until they sign out, and the Setup offers the
+sign-out.
 
 ## What is logged
 
@@ -65,7 +70,7 @@ Three layers hold that:
 | Theft of the disk or of a backup | Sealed per person; the KEK lives apart (`$HUB_KEK_FILE`) and off-host backups are encrypted to a key that is not on the server. |
 | A request to somewhere else than WhatsApp | The dialer refuses private, loopback and link-local addresses; WhatsApp's own requests follow redirects only on `*.whatsapp.net`, `*.whatsapp.com` and `*.fbcdn.net`; the one exception is an attachment link of an approved draft, fetched from any public address, with redirects to public addresses only (it tells that site the hub's address and the time of the send); environment proxies are ignored. With the hub's tunnel the traffic leaves through the family's line. |
 | A poisoned or malicious dependency update | Pinned commit, vendored tree, offline builds, no bot, a CI guard that fails an unrecorded change of `vendor/`, and a reviewed checklist per bump (`BUMP.md`). |
-| Someone of the family asking a code for another person's number | The setup is per person (`acc`, `sub` of the identity, never a parameter): a code is shown only to the person who asked, and it links that person's own device only once it is typed on the phone of that number (WhatsApp shows a notice there). At most 5 codes per person in an hour, also across signing out and starting over. |
+| Someone of the family asking a code for another person's number | The setup is per person (`acc`, `sub` of the identity, never a parameter): a code is shown only to the person who asked, and it links that person's own device only once it is typed on the phone of that number (WhatsApp shows a notice there). At most 5 codes per person in an hour, also across signing out, starting over and restarts of the module (the times are stored); a code the module never asked WhatsApp for (no worker place, already linked) does not count. |
 | Another session taking the device over (a stolen session, or a second instance of the module) | WhatsApp's "stream replaced" leaves the person's account in an error state with no automatic reconnect; the first status call (the Setup, a tool) an hour later reconnects. |
 | The account being flagged by WhatsApp | The module never goes online, never types, never sets presence, never marks read by itself, starts no chat, caps sends and waits 24 hours after pairing. It cannot make an unofficial client safe: see the README. |
 

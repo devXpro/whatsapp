@@ -5,8 +5,9 @@
 // Each person reaches only their own WhatsApp: everything is keyed by the verified identity of the request (account
 // and person), never by a parameter. A person's WhatsApp is an account.Account behind the account.Manager (the
 // person's worker process); this package never sees a WhatsApp key or the store of messages. What it keeps in memory
-// only: the drafts (DraftTTL), the pairing guard and when the last pairing code runs out. What it stores: the number of sends per person per Warsaw day
-// (Store), so the send cap (a rolling 24 hours) and the gap between sends hold across restarts.
+// only: the drafts (DraftTTL) and when the last pairing code runs out. What it stores (Store): the times of each
+// person's recent sends and pairing codes, so the send cap (a rolling 24 hours), the gap between sends and the cap of
+// pairing codes per hour hold across restarts.
 //
 // Nothing personal is logged: no text, name, number, chat ref, pairing code, and no error string of an Account (an
 // error is logged by its account code or Go type only, see errKind).
@@ -15,7 +16,6 @@ package core
 import (
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -102,9 +102,8 @@ type person struct {
 	// send lets one send of the person run at a time, so a draft sent twice at once goes out once.
 	send sync.Mutex
 
-	mu       sync.Mutex
-	drafts   map[string]*draft
-	pairings []time.Time // pairing codes asked in the last hour
+	mu     sync.Mutex
+	drafts map[string]*draft
 	// codeUntil is when the last pairing code shown runs out: past it, the setup says the code expired.
 	codeUntil time.Time
 }
@@ -183,7 +182,8 @@ func (s *Service) Run(ctx context.Context) {
 	}
 }
 
-// Sweep drops what outlived its time: old drafts and pairing guard entries, and people with nothing left in memory.
+// Sweep drops what outlived its time: old drafts, and people with nothing left in memory (no draft, and no code
+// that ran out in the last hour).
 func (s *Service) Sweep() {
 	now := s.now()
 	s.mu.Lock()
@@ -195,19 +195,13 @@ func (s *Service) Sweep() {
 				delete(p.drafts, id)
 			}
 		}
-		p.pairings = lastHour(p.pairings, now)
-		empty := len(p.drafts) == 0 && len(p.pairings) == 0
+		empty := len(p.drafts) == 0 && now.Sub(p.codeUntil) >= time.Hour
 		p.mu.Unlock()
 		if empty && p.send.TryLock() { // nobody sends right now
 			delete(s.people, c)
 			p.send.Unlock()
 		}
 	}
-}
-
-// lastHour keeps the times of the last hour.
-func lastHour(ts []time.Time, now time.Time) []time.Time {
-	return slices.DeleteFunc(ts, func(t time.Time) bool { return now.Sub(t) >= time.Hour })
 }
 
 // peek is c's Account when c has one, through Peeker when the Manager has it; nil, nil when c has none.

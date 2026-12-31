@@ -55,15 +55,17 @@ send anything without a prepared draft and your yes to that draft, and reading o
    phone: WhatsApp, **Linked devices**, **Link a device**, **Link with phone number instead**, and type the code. The
    device is called "Chrome (Mac OS)" in your list of linked devices. The Setup checks by itself (or tap **Check**)
    and says the code expired if it was not typed in time: send the number again for a new one. At most 5 codes an
-   hour.
+   hour (kept across restarts of the module). A code that was not typed frees its place on the hub a minute or two
+   after it expired.
 3. The Setup then shows WhatsApp as set up, and the module fills in your recent chats. For the first 24 hours it sends
    nothing.
 
 **Signing out** of the Setup, **person delete** and **account delete** unlink the device in WhatsApp (as far as
-WhatsApp answers) and erase the person's keys and messages. If you remove the device in WhatsApp (or leave the phone
-offline for 14 days) the module shows "needs setup" and the Setup says the phone unlinked it: link again; your chats
-stay readable meanwhile, but nothing can be sent until you link the same number again. Linking another number starts
-with no chats at all.
+WhatsApp answers) and erase the person's keys and messages; they finish even if you leave the page. If the module
+could not reach WhatsApp then, remove "Chrome (Mac OS)" from Linked devices on the phone yourself. If you remove the
+device in WhatsApp (or leave the phone offline for 14 days) the module shows "needs setup" and the Setup says the phone
+unlinked it, with **Sign out**: sign out (that erases the chats kept here), then link again. Until then your chats
+stay readable, but nothing can be sent. Linking another number starts with no chats at all.
 
 ## What is kept, and what never is
 

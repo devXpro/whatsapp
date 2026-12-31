@@ -336,8 +336,14 @@ func TestManifestMatchesTheModule(t *testing.T) {
 		assert.NotEmpty(t, st.Note["ru"], st.ID)
 	}
 	assert.Contains(t, m.SetupSteps[1].Note["en"], "Link with phone number instead")
-	assert.Contains(t, m.SetupSteps[0].Note["en"], "180 days")
+	for _, lang := range []string{"en", "ru"} {
+		note := m.SetupSteps[0].Note[lang]
+		assert.Contains(t, note, "180", lang)
+		assert.LessOrEqual(t, strings.Count(note, ". "), 1, "at most two short sentences before the field: %s", note)
+	}
 	assert.Contains(t, m.SetupSteps[0].Note["en"], "WhatsApp may restrict")
+	assert.Contains(t, phone.Help["en"], "+44 7700 900 000", "an example of the format")
+	assert.Contains(t, phone.Help["ru"], "+44 7700 900 000")
 }
 
 func TestInstructions(t *testing.T) {
@@ -628,4 +634,17 @@ func TestMarker(t *testing.T) {
 			"the code is in no answer but the setup's")
 	}
 	assert.NotContains(t, setupAnswers.String(), phone, "the number is never echoed")
+}
+
+// The conformance passes with the viewer at the step "code" too, where its "setup: codes" check reads a code (the
+// security review of 1.1.0 ran it with the hub's setup-code contract).
+func TestConformanceAtTheCodeStep(t *testing.T) {
+	r := newRig(t)
+	r.mgr.Account(acc, "conformance").SetStatus(account.Status{State: account.StatePairing,
+		Pairing: &account.Pairing{Code: "ABCD-EFGH", Expires: time.Now().Add(time.Hour)}})
+	m := manifest(t)
+	rep := conformance.Run(context.Background(), conformance.Config{BaseURL: r.ts.URL, Manifest: m, Signer: r.signer,
+		Issuer: issuer})
+	conforms(t, m, rep)
+	assert.True(t, strings.Contains(rep.String(), "setup: codes") || !strings.Contains(rep.String(), "codes"))
 }

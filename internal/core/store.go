@@ -7,9 +7,9 @@ import (
 	"time"
 )
 
-// Store is what the core keeps in the database itself: the times of each person's recent sends (the send pacing
-// must hold across restarts), and the database's health and size for the hub. The times are plain numbers: no text,
-// name, number or chat is stored with them.
+// Store is what the core keeps in the database itself: the times of each person's recent sends and pairing codes
+// (the send pacing and the cap of codes must hold across restarts), and the database's health and size for the hub.
+// The times are plain numbers: no text, name, number, code or chat is stored with them.
 type Store interface {
 	// TakeSend counts one send of (acc, sub) at at, atomically, unless l refuses it: l.Cap sends counted in the
 	// l.Window before at, or one less than l.Gap before at. A refusal counts nothing and says when a send may go.
@@ -18,6 +18,11 @@ type Store interface {
 	GiveBackSend(ctx context.Context, acc, sub string, at time.Time) error
 	// Sends is the number of sends counted after since.
 	Sends(ctx context.Context, acc, sub string, since time.Time) (int, error)
+	// TakePairing counts one pairing code of (acc, sub) at at, atomically, unless perHour were counted in the hour
+	// before at; a refusal (false) counts nothing.
+	TakePairing(ctx context.Context, acc, sub string, at time.Time, perHour int) (bool, error)
+	// GiveBackPairing un-counts the code taken at at: one that was never asked of WhatsApp.
+	GiveBackPairing(ctx context.Context, acc, sub string, at time.Time) error
 	// DeletePerson drops every count of (acc, sub); DeleteAccount every count of acc.
 	DeletePerson(ctx context.Context, acc, sub string) error
 	DeleteAccount(ctx context.Context, acc string) error
@@ -59,39 +64,66 @@ func judge(times []time.Time, at time.Time, l SendLimits) Take {
 	return Take{OK: true}
 }
 
+// pairingLimits are the SendLimits of the pairing codes: perHour in any hour, no gap.
+func pairingLimits(perHour int) SendLimits { return SendLimits{Window: time.Hour, Cap: perHour} }
+
 // Memory is a Store in memory, for tests.
 type Memory struct {
 	mu sync.Mutex
-	t  map[[2]string][]time.Time
+	t  map[[2]string][]time.Time // sends
+	p  map[[2]string][]time.Time // pairing codes
 }
 
 var _ Store = (*Memory)(nil)
 
 // NewMemory returns an empty Memory.
-func NewMemory() *Memory { return &Memory{t: map[[2]string][]time.Time{}} }
+func NewMemory() *Memory {
+	return &Memory{t: map[[2]string][]time.Time{}, p: map[[2]string][]time.Time{}}
+}
 
-// TakeSend implements Store.
-func (m *Memory) TakeSend(_ context.Context, acc, sub string, at time.Time, l SendLimits) (Take, error) {
+// take is TakeSend over the times in ts.
+func (m *Memory) take(ts map[[2]string][]time.Time, acc, sub string, at time.Time, l SendLimits) Take {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := [2]string{acc, sub}
-	kept := slices.DeleteFunc(m.t[k], func(t time.Time) bool { return !t.After(at.Add(-l.Window)) })
+	kept := slices.DeleteFunc(ts[k], func(t time.Time) bool { return !t.After(at.Add(-l.Window)) })
 	take := judge(kept, at, l)
 	if take.OK {
 		kept = append(kept, at)
 	}
-	m.t[k] = kept
-	return take, nil
+	ts[k] = kept
+	return take
+}
+
+// giveBack is GiveBackSend over the times in ts.
+func (m *Memory) giveBack(ts map[[2]string][]time.Time, acc, sub string, at time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := [2]string{acc, sub}
+	if i := slices.IndexFunc(ts[k], at.Equal); i >= 0 {
+		ts[k] = slices.Delete(ts[k], i, i+1)
+	}
+}
+
+// TakeSend implements Store.
+func (m *Memory) TakeSend(_ context.Context, acc, sub string, at time.Time, l SendLimits) (Take, error) {
+	return m.take(m.t, acc, sub, at, l), nil
 }
 
 // GiveBackSend implements Store.
 func (m *Memory) GiveBackSend(_ context.Context, acc, sub string, at time.Time) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	k := [2]string{acc, sub}
-	if i := slices.IndexFunc(m.t[k], at.Equal); i >= 0 {
-		m.t[k] = slices.Delete(m.t[k], i, i+1)
-	}
+	m.giveBack(m.t, acc, sub, at)
+	return nil
+}
+
+// TakePairing implements Store.
+func (m *Memory) TakePairing(_ context.Context, acc, sub string, at time.Time, perHour int) (bool, error) {
+	return m.take(m.p, acc, sub, at, pairingLimits(perHour)).OK, nil
+}
+
+// GiveBackPairing implements Store.
+func (m *Memory) GiveBackPairing(_ context.Context, acc, sub string, at time.Time) error {
+	m.giveBack(m.p, acc, sub, at)
 	return nil
 }
 
@@ -113,6 +145,7 @@ func (m *Memory) DeletePerson(_ context.Context, acc, sub string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.t, [2]string{acc, sub})
+	delete(m.p, [2]string{acc, sub})
 	return nil
 }
 
@@ -120,9 +153,11 @@ func (m *Memory) DeletePerson(_ context.Context, acc, sub string) error {
 func (m *Memory) DeleteAccount(_ context.Context, acc string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for k := range m.t {
-		if k[0] == acc {
-			delete(m.t, k)
+	for _, ts := range []map[[2]string][]time.Time{m.t, m.p} {
+		for k := range ts {
+			if k[0] == acc {
+				delete(ts, k)
+			}
 		}
 	}
 	return nil
@@ -133,8 +168,10 @@ func (m *Memory) Usage(context.Context) (map[string]int64, int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := map[string]int64{}
-	for k := range m.t {
-		out[k[0]] += 64
+	for _, ts := range []map[[2]string][]time.Time{m.t, m.p} {
+		for k := range ts {
+			out[k[0]] += 64
+		}
 	}
 	return out, 0, nil
 }

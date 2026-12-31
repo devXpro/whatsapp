@@ -14,12 +14,16 @@ import (
 // SendCountCollection keeps the times of each person's recent sends.
 const SendCountCollection = "wa_sendcount"
 
+// PairingCountCollection keeps the times of each person's pairing codes of the last hour (the cap of codes).
+const PairingCountCollection = "wa_paircount"
+
 // sendCountKeep is how long a person's times outlive their last send's window before Mongo's TTL monitor drops them.
 const sendCountKeep = time.Hour
 
 // Mongo is the Store over the module's database. The send times live in SendCountCollection, one document per
-// person: {_id, acc, sub, t: [unix milliseconds, oldest first], ok, expires_at}, with a TTL index on expires_at.
-// Usage measures every collection of the database, by its plain acc field.
+// person: {_id, acc, sub, t: [unix milliseconds, oldest first], ok, expires_at}, with a TTL index on expires_at;
+// the pairing codes' times live in PairingCountCollection, in documents of the same form. Usage measures every
+// collection of the database, by its plain acc field.
 type Mongo struct {
 	db *mongo.Database
 }
@@ -42,20 +46,23 @@ func decodeSendTimes(raw bson.Raw) (sendTimes, error) {
 	return doc, nil
 }
 
-// OpenMongo uses db and makes sure the indexes of SendCountCollection exist.
+// OpenMongo uses db and makes sure the indexes of SendCountCollection and PairingCountCollection exist.
 func OpenMongo(ctx context.Context, db *mongo.Database) (*Mongo, error) {
 	m := &Mongo{db: db}
-	_, err := m.c().Indexes().CreateMany(ctx, []mongo.IndexModel{
-		{Keys: bson.D{{Key: "acc", Value: 1}, {Key: "sub", Value: 1}}},
-		{Keys: bson.D{{Key: "expires_at", Value: 1}}, Options: options.Index().SetExpireAfterSeconds(0)},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("core: creating the indexes of %s: %w", SendCountCollection, err)
+	for _, c := range []*mongo.Collection{m.c(), m.pc()} {
+		_, err := c.Indexes().CreateMany(ctx, []mongo.IndexModel{
+			{Keys: bson.D{{Key: "acc", Value: 1}, {Key: "sub", Value: 1}}},
+			{Keys: bson.D{{Key: "expires_at", Value: 1}}, Options: options.Index().SetExpireAfterSeconds(0)},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("core: creating the indexes of %s: %w", c.Name(), err)
+		}
 	}
 	return m, nil
 }
 
-func (m *Mongo) c() *mongo.Collection { return m.db.Collection(SendCountCollection) }
+func (m *Mongo) c() *mongo.Collection  { return m.db.Collection(SendCountCollection) }
+func (m *Mongo) pc() *mongo.Collection { return m.db.Collection(PairingCountCollection) }
 
 // countID is the document id of a person. The hub's ids hold no NUL.
 func countID(acc, sub string) string { return acc + "\x00" + sub }
@@ -64,6 +71,33 @@ func countID(acc, sub string) string { return acc + "\x00" + sub }
 // the times outside the window, judges the send by what is left, and appends at only when it may go. Two first
 // sends at once may collide on the insert (a duplicate key), so it is tried twice.
 func (m *Mongo) TakeSend(ctx context.Context, acc, sub string, at time.Time, l SendLimits) (Take, error) {
+	res, err := takeIn(ctx, m.c(), acc, sub, at, l)
+	if err != nil {
+		return Take{}, fmt.Errorf("core: counting a send: %w", err)
+	}
+	return res, nil
+}
+
+// TakePairing implements Store, as TakeSend over PairingCountCollection.
+func (m *Mongo) TakePairing(ctx context.Context, acc, sub string, at time.Time, perHour int) (bool, error) {
+	res, err := takeIn(ctx, m.pc(), acc, sub, at, pairingLimits(perHour))
+	if err != nil {
+		return false, fmt.Errorf("core: counting a pairing code: %w", err)
+	}
+	return res.OK, nil
+}
+
+// GiveBackPairing implements Store.
+func (m *Mongo) GiveBackPairing(ctx context.Context, acc, sub string, at time.Time) error {
+	_, err := m.pc().UpdateOne(ctx, bson.M{"_id": countID(acc, sub)}, bson.M{"$pull": bson.M{"t": at.UnixMilli()}})
+	if err != nil {
+		return fmt.Errorf("core: giving a pairing code back: %w", err)
+	}
+	return nil
+}
+
+// takeIn is TakeSend's update over collection c.
+func takeIn(ctx context.Context, c *mongo.Collection, acc, sub string, at time.Time, l SendLimits) (Take, error) {
 	now := at.UnixMilli()
 	expires := at.Add(l.Window + sendCountKeep)
 	kept := bson.M{"$filter": bson.M{"input": bson.M{"$ifNull": bson.A{"$t", bson.A{}}},
@@ -82,7 +116,7 @@ func (m *Mongo) TakeSend(ctx context.Context, acc, sub string, at time.Time, l S
 	var err error
 	for range 2 {
 		var raw bson.Raw
-		raw, err = m.c().FindOneAndUpdate(ctx, bson.M{"_id": countID(acc, sub)}, update,
+		raw, err = c.FindOneAndUpdate(ctx, bson.M{"_id": countID(acc, sub)}, update,
 			options.FindOneAndUpdate().SetUpsert(true).SetReturnDocument(options.After)).Raw()
 		switch {
 		case err == nil:
@@ -99,10 +133,10 @@ func (m *Mongo) TakeSend(ctx context.Context, acc, sub string, at time.Time, l S
 			}
 			return judge(times, at, l), nil
 		case !mongo.IsDuplicateKeyError(err):
-			return Take{}, fmt.Errorf("core: counting a send: %w", err)
+			return Take{}, err
 		}
 	}
-	return Take{}, fmt.Errorf("core: counting a send: %w", err)
+	return Take{}, err
 }
 
 // GiveBackSend implements Store.
@@ -138,16 +172,20 @@ func (m *Mongo) Sends(ctx context.Context, acc, sub string, since time.Time) (in
 
 // DeletePerson implements Store.
 func (m *Mongo) DeletePerson(ctx context.Context, acc, sub string) error {
-	if _, err := m.c().DeleteMany(ctx, bson.M{"acc": acc, "sub": sub}); err != nil {
-		return fmt.Errorf("core: deleting a person's sends: %w", err)
+	for _, c := range []*mongo.Collection{m.c(), m.pc()} {
+		if _, err := c.DeleteMany(ctx, bson.M{"acc": acc, "sub": sub}); err != nil {
+			return fmt.Errorf("core: deleting a person's counts: %w", err)
+		}
 	}
 	return nil
 }
 
 // DeleteAccount implements Store.
 func (m *Mongo) DeleteAccount(ctx context.Context, acc string) error {
-	if _, err := m.c().DeleteMany(ctx, bson.M{"acc": acc}); err != nil {
-		return fmt.Errorf("core: deleting an account's sends: %w", err)
+	for _, c := range []*mongo.Collection{m.c(), m.pc()} {
+		if _, err := c.DeleteMany(ctx, bson.M{"acc": acc}); err != nil {
+			return fmt.Errorf("core: deleting an account's counts: %w", err)
+		}
 	}
 	return nil
 }

@@ -201,3 +201,66 @@ func TestMongoCounter(t *testing.T) {
 	assert.Zero(t, n)
 	require.NoError(t, m.Ping(ctx))
 }
+
+// TestMongoPairingCounter: the pairing codes of the last hour are counted in Mongo, atomically, apart from the
+// sends, across a restart, and the person's or the account's delete drops them; a sign-out (Forget) does not.
+func TestMongoPairingCounter(t *testing.T) {
+	ctx := context.Background()
+	d := db(t)
+	m := open(t, d)
+	t0 := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+
+	var ok atomic.Int32
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Go(func() {
+			took, err := m.TakePairing(ctx, "acc", "sub", t0, core.DefaultPairingsPerHour)
+			assert.NoError(t, err)
+			if took {
+				ok.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	assert.Equal(t, int32(core.DefaultPairingsPerHour), ok.Load())
+	n, err := m.Sends(ctx, "acc", "sub", time.Time{})
+	require.NoError(t, err)
+	assert.Zero(t, n, "the codes are not sends")
+
+	m2 := open(t, d) // a restart
+	took, err := m2.TakePairing(ctx, "acc", "sub", t0.Add(59*time.Minute), core.DefaultPairingsPerHour)
+	require.NoError(t, err)
+	assert.False(t, took, "the same hour after a restart")
+	require.NoError(t, m2.GiveBackPairing(ctx, "acc", "sub", t0))
+	took, err = m2.TakePairing(ctx, "acc", "sub", t0.Add(59*time.Minute), core.DefaultPairingsPerHour)
+	require.NoError(t, err)
+	assert.True(t, took, "a code given back frees a place")
+	took, err = m2.TakePairing(ctx, "acc", "sub", t0.Add(time.Hour), core.DefaultPairingsPerHour)
+	require.NoError(t, err)
+	assert.True(t, took, "an hour later")
+
+	var doc bson.M
+	require.NoError(t, d.Collection(core.PairingCountCollection).FindOne(ctx, bson.M{"acc": "acc", "sub": "sub"}).
+		Decode(&doc))
+	assert.ElementsMatch(t, []string{"_id", "acc", "sub", "t", "ok", "expires_at"}, func() []string {
+		var keys []string
+		for k := range doc {
+			keys = append(keys, k)
+		}
+		return keys
+	}(), "plain numbers and ids only")
+	cur, err := d.Collection(core.PairingCountCollection).Indexes().List(ctx)
+	require.NoError(t, err)
+	var idx []bson.M
+	require.NoError(t, cur.All(ctx, &idx))
+	assert.Len(t, idx, 3, "_id, acc+sub, the TTL")
+
+	took, _ = m.TakePairing(ctx, "acc2", "sub", t0, 1)
+	assert.True(t, took)
+	require.NoError(t, m.DeletePerson(ctx, "acc", "sub"))
+	took, _ = m.TakePairing(ctx, "acc", "sub", t0.Add(time.Hour), 1)
+	assert.True(t, took, "the person's delete dropped the codes")
+	require.NoError(t, m.DeleteAccount(ctx, "acc2"))
+	took, _ = m.TakePairing(ctx, "acc2", "sub", t0, 1)
+	assert.True(t, took, "the account's delete dropped the codes")
+}

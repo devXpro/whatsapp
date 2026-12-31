@@ -343,7 +343,8 @@ func (s *stack) pair(sub string) string {
 	require.Equal(s.t, core.StepCode, st.Step, st.Error)
 	pairCode := st.Codes[core.FieldCode]
 	require.True(s.t, contract.ValidSetupCode(pairCode), "a code the hub shows")
-	s.eventually(30*time.Second, sub+" linked", func() bool { return s.setup(sub, map[string]string{}).Configured })
+	// The apps' re-read and their "Check" are both a GET.
+	s.eventually(30*time.Second, sub+" linked", func() bool { return s.setup(sub, nil).Configured })
 	st = s.setup(sub, nil)
 	require.True(s.t, st.Configured)
 	require.Empty(s.t, st.Codes)
@@ -391,6 +392,19 @@ func (s *stack) docsOf(sub string) int {
 				n++
 			}
 		}
+	}
+	return n
+}
+
+// countsOf is the number of documents of person sub in the caps' collections (sends, pairing codes), which a
+// sign-out keeps on purpose: neither cap restarts with a new link.
+func (s *stack) countsOf(sub string) int {
+	s.t.Helper()
+	n := 0
+	for _, coll := range []string{core.SendCountCollection, core.PairingCountCollection} {
+		c, err := s.db.Collection(coll).CountDocuments(context.Background(), bson.M{"acc": e2eAcc, "sub": sub})
+		require.NoError(s.t, err)
+		n += int(c)
 	}
 	return n
 }
@@ -507,7 +521,7 @@ func TestEndToEnd(t *testing.T) {
 	assert.False(t, signedOut.Configured)
 	assert.Equal(t, core.StepPhone, signedOut.Step)
 	s.eventually(10*time.Second, "the signed-out worker exits", func() bool { return len(s.collectWorkers()) == 2 })
-	assert.Zero(t, s.docsOf("per_d"), "nothing of the signed-out person is left")
+	assert.Equal(t, s.countsOf("per_d"), s.docsOf("per_d"), "nothing of the signed-out person is left but the caps' counts")
 	assert.False(t, s.status("per_d").Configured)
 
 	// Usage: every document carries a plain acc, and the account's bytes are reported.
@@ -543,8 +557,8 @@ func TestEndToEnd(t *testing.T) {
 		counts[coll] = len(docs)
 	}
 	t.Logf("documents checked: %v", counts)
-	for _, coll := range []string{vault.PeopleCollection, core.SendCountCollection, "wa_messages", "wa_chats",
-		"wa_state", "wa_identities", "wa_sessions"} {
+	for _, coll := range []string{vault.PeopleCollection, core.SendCountCollection, core.PairingCountCollection,
+		"wa_messages", "wa_chats", "wa_state", "wa_identities", "wa_sessions"} {
 		assert.Positive(t, counts[coll], coll)
 	}
 	logs := s.logs.String()

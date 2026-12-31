@@ -6,9 +6,10 @@ import (
 )
 
 // DeletePerson erases everything of person sub in account acc: their WhatsApp (the device unlinked, best effort,
-// and every key and message in the worker), their drafts, and their send counts. A person the module never knew is
-// fine, and so is a second call.
+// and every key and message in the worker), their drafts, and their send and pairing counts. A person the module
+// never knew is fine, and so is a second call. Like Disconnect, it runs to its end even when ctx ends first.
 func (s *Service) DeletePerson(ctx context.Context, acc, sub string) error {
+	ctx = context.WithoutCancel(ctx)
 	c := Caller{Acc: acc, Sub: sub}
 	s.drop(c)
 	if err := s.mgr.Forget(ctx, acc, sub); err != nil {
@@ -17,8 +18,10 @@ func (s *Service) DeletePerson(ctx context.Context, acc, sub string) error {
 	return s.st.DeletePerson(ctx, acc, sub)
 }
 
-// DeleteAccount erases everything of every person of account acc (the Manager must be a Lister).
+// DeleteAccount erases everything of every person of account acc (the Manager must be a Lister), to its end even
+// when ctx ends first.
 func (s *Service) DeleteAccount(ctx context.Context, acc string) error {
+	ctx = context.WithoutCancel(ctx)
 	l, ok := s.mgr.(Lister)
 	if !ok {
 		return errors.New("core: the manager cannot list an account's people")

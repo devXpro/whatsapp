@@ -54,13 +54,11 @@ setup_steps:
   - id: phone
     note:
       en: >-
-        Type the number of your WhatsApp phone. The next step shows a code to type in WhatsApp on that phone.
-        WhatsApp may restrict accounts of unofficial apps. Messages are kept here for 180 days, encrypted, and only
-        you see them.
+        WhatsApp may restrict accounts of unofficial apps. Your messages are kept here for 180 days, encrypted, for
+        you only.
       ru: >-
-        Введите номер телефона с вашим WhatsApp. На следующем шаге появится код: его нужно ввести в WhatsApp на этом
-        телефоне. WhatsApp может ограничить аккаунты неофициальных приложений. Сообщения хранятся здесь 180 дней,
-        зашифрованными, и видите их только вы.
+        WhatsApp может ограничить аккаунты неофициальных приложений. Сообщения хранятся здесь 180 дней,
+        зашифрованными, и видны только вам.
   - id: code
     note:
       en: >-
@@ -78,6 +76,9 @@ setup:
     label:
       en: Phone number, with + and the country code
       ru: Номер телефона, с + и кодом страны
+    help:
+      en: For example +44 7700 900 000
+      ru: Например, +44 7700 900 000
   - key: code
     type: code
     step: code
@@ -104,8 +105,8 @@ setup_errors:
     en: WhatsApp refuses this version of the module; the hub's admin has to update it.
     ru: WhatsApp не принимает эту версию модуля; админ хаба должен её обновить.
   logged_out:
-    en: Your phone unlinked this device, or it was offline for 14 days. Link it again.
-    ru: Телефон отвязал это устройство, или оно было офлайн 14 дней. Подключите снова.
+    en: Your phone unlinked this device, or it was offline for 14 days. Sign out, then link it again.
+    ru: Телефон отвязал это устройство, или оно было офлайн 14 дней. Выйдите и подключите снова.
   unavailable:
     en: WhatsApp is not reachable on the hub right now. Try again in a minute.
     ru: WhatsApp на хабе сейчас недоступен. Попробуйте через минуту.

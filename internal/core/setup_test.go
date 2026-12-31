@@ -76,9 +76,9 @@ func linked(errCode string) contract.SetupState {
 		Configured: true, Step: core.StepPhone, Error: errCode}
 }
 
-// showing is the step "code" with code.
+// showing is the step "code" with code (shown, never "set").
 func showing(code string) contract.SetupState {
-	return contract.SetupState{Fields: map[string]bool{core.FieldPhone: true, core.FieldCode: true},
+	return contract.SetupState{Fields: map[string]bool{core.FieldPhone: true, core.FieldCode: false},
 		Step: core.StepCode, Codes: map[string]string{core.FieldCode: code}}
 }
 
@@ -95,7 +95,7 @@ func TestSetupLinksByCode(t *testing.T) {
 	assert.Equal(t, unlinked(""), w.put(map[string]string{}), "an empty PUT re-reads")
 	assert.Equal(t, unlinked(""), w.put(nil))
 	w.noAccount()
-	assert.Equal(t, contract.Status{Detail: "not_paired"}, w.svc.Status(w.ctx(), w.c))
+	assert.Equal(t, contract.Status{}, w.svc.Status(w.ctx(), w.c), "no detail: the hub says it needs setup")
 
 	st := w.put(map[string]string{core.FieldPhone: " +44 (7700) 900-222 "})
 	a := w.mgr.Account(acc, sub)
@@ -106,7 +106,7 @@ func TestSetupLinksByCode(t *testing.T) {
 	assert.Equal(t, showing(code), st)
 	assert.Equal(t, showing(code), w.get(), "the apps read it again while the code is shown")
 	assert.Equal(t, showing(code), w.put(map[string]string{}), "Check")
-	assert.Equal(t, contract.Status{Detail: "pairing"}, w.svc.Status(w.ctx(), w.c))
+	assert.Equal(t, contract.Status{}, w.svc.Status(w.ctx(), w.c), "never the code, nor a state code")
 
 	// A number sent again from a stale screen asks no second code.
 	assert.Equal(t, showing(code), w.put(map[string]string{core.FieldPhone: "+447700900444"}))
@@ -273,20 +273,21 @@ func TestSetupInEveryState(t *testing.T) {
 		pairs  bool // a number at this point asks for a code
 	}{
 		{"connecting", account.Status{State: account.StateConnecting}, linked(""),
-			contract.Status{Configured: true, Healthy: true, Detail: "connecting"}, false},
+			contract.Status{Configured: true, Healthy: true, Detail: core.DetailConnecting}, false},
 		{"syncing", account.Status{State: account.StateConnected, Syncing: true}, linked(""),
 			contract.Status{Configured: true, Healthy: true}, false},
-		{"logged out", account.Status{State: account.StateLoggedOut, Detail: "phone"}, unlinked(core.SetupLoggedOut),
-			contract.Status{Detail: "logged_out"}, true},
+		// Logged out: configured, so the apps offer the sign-out that erases the ended link's chats.
+		{"logged out", account.Status{State: account.StateLoggedOut, Detail: "phone"}, linked(core.SetupLoggedOut),
+			contract.Status{Detail: core.DetailLoggedOut}, true},
 		{"banned", account.Status{State: account.StateBanned}, linked(""),
-			contract.Status{Configured: true, Detail: "banned"}, false},
+			contract.Status{Configured: true, Detail: core.DetailBanned}, false},
 		{"outdated", account.Status{State: account.StateOutdated}, linked(""),
-			contract.Status{Configured: true, Detail: "outdated"}, false},
+			contract.Status{Configured: true, Detail: core.DetailOutdated}, false},
 		{"error", account.Status{State: account.StateError, Detail: "crash_loop"}, linked(""),
-			contract.Status{Configured: true, Detail: "error"}, false},
+			contract.Status{Configured: true, Detail: core.DetailTrouble}, false},
 		{"a code the hub cannot show", account.Status{State: account.StatePairing,
 			Pairing: &account.Pairing{Code: "abcd efgh", Expires: time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)}},
-			unlinked(core.SetupFailed), contract.Status{Detail: "pairing"}, false},
+			unlinked(core.SetupFailed), contract.Status{}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newWorld(t)
@@ -311,7 +312,7 @@ func TestSetupInEveryState(t *testing.T) {
 	w.account()
 	w.mgr.SetGetErr(account.ErrUnavailable)
 	assert.Equal(t, linked(core.SetupUnavailable), w.get())
-	assert.Equal(t, contract.Status{Configured: true, Detail: "unavailable"}, w.svc.Status(w.ctx(), w.c))
+	assert.Equal(t, contract.Status{Configured: true, Detail: core.DetailUnavailable}, w.svc.Status(w.ctx(), w.c))
 	// Its status cannot be read.
 	w = newWorld(t)
 	w.account().SetErr(fake.MethodStatus, account.ErrUnavailable)

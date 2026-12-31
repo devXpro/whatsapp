@@ -82,11 +82,25 @@ func (s *Service) PutSetup(ctx context.Context, c Caller, values map[string]stri
 	if !ok {
 		return s.setupOf(c, v, SetupInvalidPhone), nil
 	}
-	if !s.pairingTurn(c) {
+	at := s.now()
+	switch ok, err := s.st.TakePairing(ctx, c.Acc, c.Sub, at, s.cfg.PairingsPerHour); {
+	case err != nil:
+		s.log.Warn("a pairing code cannot be counted", zap.String("kind", errKind(err)))
+		return s.setupOf(c, v, SetupUnavailable), nil
+	case !ok:
 		return s.setupOf(c, v, SetupTooManyCodes), nil
 	}
-	p, err := s.pair(ctx, c, phone)
+	a, err := s.mgr.Get(ctx, c.Acc, c.Sub)
+	if err != nil { // no worker for the person now (the module's worker limit, a restart): WhatsApp was not asked
+		s.log.Warn("a person's worker cannot be had for a pairing", zap.String("kind", errKind(err)))
+		s.giveBackPairing(ctx, c, at)
+		return s.setupOf(c, s.look(ctx, c), SetupUnavailable), nil
+	}
+	p, err := s.pair(ctx, a, phone)
 	if err != nil {
+		if errors.Is(err, account.ErrAlreadyPaired) {
+			s.giveBackPairing(ctx, c, at)
+		}
 		code := s.pairError(err)
 		return s.setupOf(c, s.look(ctx, c), code), nil
 	}
@@ -94,7 +108,9 @@ func (s *Service) PutSetup(ctx context.Context, c Caller, values map[string]stri
 	return s.setupOf(c, view{st: account.Status{State: account.StatePairing, Pairing: &p}}, ""), nil
 }
 
-// setupOf is the setup of c in state v; errCode, when not empty, is the error of the call that answers it.
+// setupOf is the setup of c in state v; errCode, when not empty, is the error of the call that answers it. A
+// person who may hold a device or chats (linked, logged out, or not readable now) is configured, so that the apps
+// offer the sign-out that erases them.
 func (s *Service) setupOf(c Caller, v view, errCode string) contract.SetupState {
 	st := contract.SetupState{Fields: map[string]bool{FieldPhone: false, FieldCode: false}, Step: StepPhone}
 	switch {
@@ -106,7 +122,7 @@ func (s *Service) setupOf(c Caller, v view, errCode string) contract.SetupState 
 	case v.st.State == account.StatePairing:
 		if code := v.st.Pairing.Code; contract.ValidSetupCode(code) {
 			s.codeShown(c, v.st.Pairing.Expires)
-			st.Step, st.Fields[FieldPhone], st.Fields[FieldCode] = StepCode, true, true
+			st.Step, st.Fields[FieldPhone] = StepCode, true // a code is shown, never "set"
 			st.Codes = map[string]string{FieldCode: code}
 			break
 		}
@@ -116,7 +132,8 @@ func (s *Service) setupOf(c Caller, v view, errCode string) contract.SetupState 
 		if errCode == "" && s.codeExpired(c) {
 			errCode = SetupCodeExpired
 		}
-	case v.st.State == account.StateLoggedOut:
+	case v.st.State == account.StateLoggedOut: // the chats of the ended link stay until the person signs out
+		st.Configured, st.Fields[FieldPhone] = true, true
 		if errCode == "" {
 			errCode = SetupLoggedOut
 		}
@@ -149,32 +166,20 @@ func (s *Service) codeExpired(c Caller) bool {
 }
 
 // Disconnect forgets c's WhatsApp: the device is unlinked (best effort) and everything of c in the worker and the
-// drafts in memory are gone. The send times and the pairing codes of the last hour stay: neither a reconnect nor
-// starting the setup over resets a cap.
+// drafts in memory are gone. It runs to its end even when ctx ends first (the person left the page, the hub's
+// timeout): the Manager bounds it. The send times and the pairing codes of the last hour stay in the Store: neither
+// a reconnect nor starting the setup over resets a cap.
 func (s *Service) Disconnect(ctx context.Context, c Caller) error {
-	s.mu.Lock()
-	if old, ok := s.people[c]; ok {
-		delete(s.people, c)
-		old.mu.Lock()
-		if asked := lastHour(old.pairings, s.now()); len(asked) > 0 {
-			s.people[c] = &person{drafts: map[string]*draft{}, pairings: asked}
-		}
-		old.mu.Unlock()
-	}
-	s.mu.Unlock()
-	if err := s.mgr.Forget(ctx, c.Acc, c.Sub); err != nil {
+	s.drop(c)
+	if err := s.mgr.Forget(context.WithoutCancel(ctx), c.Acc, c.Sub); err != nil {
 		return err
 	}
 	s.log.Info("a person disconnected their WhatsApp")
 	return nil
 }
 
-// pair asks WhatsApp for a pairing code of phone for c, making c's Account when they have none.
-func (s *Service) pair(ctx context.Context, c Caller, phone string) (account.Pairing, error) {
-	a, err := s.mgr.Get(ctx, c.Acc, c.Sub)
-	if err != nil {
-		return account.Pairing{}, err
-	}
+// pair asks WhatsApp for a pairing code of phone on a.
+func (s *Service) pair(ctx context.Context, a account.Account, phone string) (account.Pairing, error) {
 	cctx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 	p, err := a.StartPairing(cctx, phone)
@@ -206,18 +211,11 @@ func (s *Service) pairError(err error) string {
 	return SetupFailed
 }
 
-// pairingTurn counts a pairing code of c against PairingsPerHour; false when the hour's are used up.
-func (s *Service) pairingTurn(c Caller) bool {
-	p := s.person(c)
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	now := s.now()
-	p.pairings = lastHour(p.pairings, now)
-	if len(p.pairings) >= s.cfg.PairingsPerHour {
-		return false
+// giveBackPairing un-counts c's pairing code taken at at, which WhatsApp was never asked for.
+func (s *Service) giveBackPairing(ctx context.Context, c Caller, at time.Time) {
+	if err := s.st.GiveBackPairing(ctx, c.Acc, c.Sub, at); err != nil {
+		s.log.Warn("a pairing code cannot be given back", zap.String("kind", errKind(err)))
 	}
-	p.pairings = append(p.pairings, now)
-	return true
 }
 
 // normalizePhone reads a number as people type it ("+44 7700-900-000", "0044 7700 900 000", "+44 (7700) 900 000") into
@@ -277,23 +275,40 @@ func (s *Service) look(ctx context.Context, c Caller) view {
 	return view{a: a, st: st}
 }
 
+// The Status details: the apps show them to the person, so they are short plain sentences, never a state code.
+const (
+	DetailConnecting  = "Connecting to WhatsApp."
+	DetailLoggedOut   = "The phone unlinked this device. Sign out, then link it again."
+	DetailBanned      = "WhatsApp restricts this account for now."
+	DetailOutdated    = "WhatsApp refuses this version; the hub's admin has to update it."
+	DetailTrouble     = "WhatsApp is not working here right now; it retries by itself."
+	DetailUnavailable = "WhatsApp is not reachable on the hub right now."
+	DetailNoDatabase  = "The database does not answer."
+)
+
 // Status is the hub's status of the person who looks (sub is the viewer): configured once they linked a device,
-// healthy while it is connected or (re)connecting. Detail is a state code, never personal data. It never makes an Account.
+// healthy while it is connected or (re)connecting. Detail is a short sentence for the person, never personal data,
+// and empty while nothing is linked (the hub's "needs setup" says it all). It never makes an Account.
 func (s *Service) Status(ctx context.Context, c Caller) contract.Status {
 	if err := s.st.Ping(ctx); err != nil {
-		return contract.Status{Detail: "the database does not answer"}
+		return contract.Status{Detail: DetailNoDatabase}
 	}
 	v := s.look(ctx, c)
 	switch {
 	case v.down:
-		return contract.Status{Configured: true, Detail: "unavailable"}
-	case v.st.State == account.StateNotPaired, v.st.State == account.StatePairing,
-		v.st.State == account.StateLoggedOut:
-		return contract.Status{Detail: string(v.st.State)}
+		return contract.Status{Configured: true, Detail: DetailUnavailable}
+	case v.st.State == account.StateNotPaired, v.st.State == account.StatePairing:
+		return contract.Status{}
+	case v.st.State == account.StateLoggedOut:
+		return contract.Status{Detail: DetailLoggedOut}
 	case v.st.State == account.StateConnected:
 		return contract.Status{Configured: true, Healthy: true}
 	case v.st.State == account.StateConnecting: // every reconnect passes through it: no flapping card
-		return contract.Status{Configured: true, Healthy: true, Detail: "connecting"}
+		return contract.Status{Configured: true, Healthy: true, Detail: DetailConnecting}
+	case v.st.State == account.StateBanned:
+		return contract.Status{Configured: true, Detail: DetailBanned}
+	case v.st.State == account.StateOutdated:
+		return contract.Status{Configured: true, Detail: DetailOutdated}
 	}
-	return contract.Status{Configured: true, Detail: string(v.st.State)}
+	return contract.Status{Configured: true, Detail: DetailTrouble}
 }

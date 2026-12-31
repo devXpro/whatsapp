@@ -190,6 +190,7 @@ type fakeWorld struct {
 	block    chan struct{} // the accounts' Logout blocks on it, when set
 	noReady  atomic.Bool   // workers crash before they are ready
 	ignoreTE atomic.Bool   // workers ignore Terminate (only Kill stops them)
+
 	unpaired map[vault.Person]bool // these people's accounts are not paired
 }
 
