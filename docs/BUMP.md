@@ -112,3 +112,9 @@ at its release. The whatsmeow pin did not change.
 type in `contract.Validate`, `setup.code`, and the conformance suite's `setup: codes`). Same author, nothing new in the
 tree; `vendor/` changes only under `github.com/devXpro/family-hub/pkg`. To be repinned to the hub's `v1.24.0` tag at
 its release. The whatsmeow pin did not change.
+
+## 2027-01-01: 64f7de68a738 -> 64f7de68a738: vendor only: family-hub contract v1.24.0 (the tag)
+
+`github.com/devXpro/family-hub v1.24.0`, the released tag of the same commit c09f8689 as the entry above: only the
+module version in `go.mod`, `go.sum` and `vendor/modules.txt` changes, the vendored tree is the same. The whatsmeow pin
+did not change.
