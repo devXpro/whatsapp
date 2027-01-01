@@ -77,8 +77,8 @@ setup:
       en: Phone number, with + and the country code
       ru: Номер телефона, с + и кодом страны
     help:
-      en: For example +44 7700 900 000
-      ru: Например, +44 7700 900 000
+      en: For example +48 123 456 789
+      ru: Например, +48 123 456 789
   - key: code
     type: code
     step: code
