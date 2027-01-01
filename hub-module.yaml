@@ -87,8 +87,8 @@ setup:
       ru: Ваш код
 setup_errors:
   invalid_phone:
-    en: Type the number with + and the country code, e.g. +44 7700 900 000.
-    ru: Введите номер с + и кодом страны, например +44 7700 900 000.
+    en: Type the number with + and the country code, e.g. +48 123 456 789.
+    ru: Введите номер с + и кодом страны, например +48 123 456 789.
   code_expired:
     en: The code expired before it was typed. Send the number again for a new one.
     ru: Код истёк, пока его не ввели. Отправьте номер ещё раз, чтобы получить новый.

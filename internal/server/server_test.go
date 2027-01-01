@@ -322,8 +322,8 @@ func TestManifestMatchesTheModule(t *testing.T) {
 		assert.LessOrEqual(t, strings.Count(note, ". "), 1, "at most two short sentences before the field: %s", note)
 	}
 	assert.Contains(t, m.SetupSteps[0].Note["en"], "WhatsApp may restrict")
-	assert.Contains(t, phone.Help["en"], "+44 7700 900 000", "an example of the format")
-	assert.Contains(t, phone.Help["ru"], "+44 7700 900 000")
+	assert.Contains(t, phone.Help["en"], "+48 123 456 789", "an example of the format")
+	assert.Contains(t, phone.Help["ru"], "+48 123 456 789")
 }
 
 func TestInstructions(t *testing.T) {
