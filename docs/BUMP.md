@@ -104,3 +104,11 @@ v3.0.5 -> v3.0.6 (indirect). The whatsmeow pin did not change.
 `setup-code` ("contract: setup codes"): `contract.FieldCode`, `SetupState.Codes` and `ValidSetupCode`, which the linking
 in the hub's Setup (module 1.1.0) needs. Same author, nothing new in the tree. To be repinned to the hub's `v1.24.0` tag
 at its release. The whatsmeow pin did not change.
+
+## 2027-01-01: 64f7de68a738 -> 64f7de68a738: vendor only: family-hub contract at release/v1.24.0
+
+`github.com/devXpro/family-hub v1.23.1-0.20270101093515-c09f8689b215`, the commit c09f8689 of the hub's branch
+`release/v1.24.0` ("Prepare release v1.24.0"): the contract of the setup codes as the hub releases it (the `code` field
+type in `contract.Validate`, `setup.code`, and the conformance suite's `setup: codes`). Same author, nothing new in the
+tree; `vendor/` changes only under `github.com/devXpro/family-hub/pkg`. To be repinned to the hub's `v1.24.0` tag at
+its release. The whatsmeow pin did not change.

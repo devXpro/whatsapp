@@ -8,7 +8,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -95,39 +94,20 @@ func manifest(t *testing.T) contract.Manifest {
 	require.NoError(t, err)
 	m, err := contract.Parse(data)
 	require.NoError(t, err)
-	require.Empty(t, slices.DeleteFunc(contract.Validate(m), func(p contract.Problem) bool {
-		return preCodeProblem(t, m, p.String())
-	}))
+	require.Empty(t, contract.Validate(m))
 	df, err := os.ReadFile("../../Dockerfile")
 	require.NoError(t, err)
 	require.Empty(t, contract.ValidateDockerfile(df, m))
 	return m
 }
 
-// preCodeProblem reports whether problem is only a contract before family-hub v1.24.0 refusing the setup field of type
-// code, which that release brings (go.mod pins the hub's branch setup-code until then; contract.Validate there does
-// not know the type yet). Once go.mod names v1.24.0 no such problem comes, and the checks are whole again.
-func preCodeProblem(t *testing.T, m contract.Manifest, problem string) bool {
-	t.Helper()
-	for i, f := range m.Setup {
-		refusal := fmt.Sprintf(`setup[%d].type: must be "text", "secret" or "sealed"`, i)
-		if f.Type == contract.FieldCode && strings.TrimPrefix(problem, "setup.type: ") == refusal {
-			t.Logf("tolerated until the hub's v1.24.0 is pinned: %s", problem)
-			return true
-		}
-	}
-	return false
-}
-
-// conforms checks a conformance report: every check passed, but the manifest's setup check of a contract before
-// v1.24.0 (preCodeProblem).
-func conforms(t *testing.T, m contract.Manifest, rep conformance.Report) {
+// conforms checks a conformance report: every check passed.
+func conforms(t *testing.T, rep conformance.Report) {
 	t.Helper()
 	for _, c := range rep.Checks {
-		if c.OK || c.Name == "manifest: setup" && preCodeProblem(t, m, c.Detail) {
-			continue
+		if !c.OK {
+			t.Errorf("conformance: %s: %s", c.Name, c.Detail)
 		}
-		t.Errorf("conformance: %s: %s", c.Name, c.Detail)
 	}
 	assert.NotEmpty(t, rep.Checks)
 }
@@ -261,7 +241,7 @@ func TestConformance(t *testing.T) {
 	m := manifest(t)
 	rep := conformance.Run(context.Background(), conformance.Config{BaseURL: r.ts.URL, Manifest: m, Signer: r.signer,
 		Issuer: issuer})
-	conforms(t, m, rep)
+	conforms(t, rep)
 	for _, check := range []string{"usage: report", "setup: get", "setup: step", "setup: empty put",
 		"refuse: bad identities on setup put", "mcp: tools/list"} {
 		assert.Contains(t, rep.String(), check)
@@ -279,7 +259,7 @@ func TestConformanceConnected(t *testing.T) {
 	m := manifest(t)
 	rep := conformance.Run(context.Background(), conformance.Config{BaseURL: r.ts.URL, Manifest: m,
 		Signer: r.signer, Issuer: issuer})
-	conforms(t, m, rep)
+	conforms(t, rep)
 }
 
 // TestManifestMatchesTheModule: the tools of the manifest are exactly the module's, with their access.
@@ -636,8 +616,7 @@ func TestMarker(t *testing.T) {
 	assert.NotContains(t, setupAnswers.String(), phone, "the number is never echoed")
 }
 
-// The conformance passes with the viewer at the step "code" too, where its "setup: codes" check reads a code (the
-// security review of 1.1.0 ran it with the hub's setup-code contract).
+// The conformance passes with the viewer at the step "code" too, where its "setup: codes" check reads a code.
 func TestConformanceAtTheCodeStep(t *testing.T) {
 	r := newRig(t)
 	r.mgr.Account(acc, "conformance").SetStatus(account.Status{State: account.StatePairing,
@@ -645,6 +624,6 @@ func TestConformanceAtTheCodeStep(t *testing.T) {
 	m := manifest(t)
 	rep := conformance.Run(context.Background(), conformance.Config{BaseURL: r.ts.URL, Manifest: m, Signer: r.signer,
 		Issuer: issuer})
-	conforms(t, m, rep)
-	assert.True(t, strings.Contains(rep.String(), "setup: codes") || !strings.Contains(rep.String(), "codes"))
+	conforms(t, rep)
+	assert.Contains(t, rep.String(), "setup: codes")
 }

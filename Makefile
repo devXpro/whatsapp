@@ -28,7 +28,7 @@ vendor-guard:
 	.github/scripts/vendor-guard.sh $(or $(BASE),main) HEAD
 
 # The hub's full module check: static rules, docker build, a sandboxed run and the conformance suite.
-# FAMILY_HUB is a family-hub checkout at v1.23.0 or later.
+# FAMILY_HUB is a family-hub checkout at v1.24.0 or later.
 check:
 	go -C $(FAMILY_HUB) run ./cmd/hubctl module check $(CURDIR)
 
