@@ -9,6 +9,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waMmsRetry"
 	"go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
 
@@ -213,8 +214,68 @@ func (a *Account) mediaRecord(ctx context.Context, ref string) (msgstore.Record,
 	return r, nil
 }
 
+// expired tells whether err is the answer of WhatsApp's servers for a file they do not keep any more.
+func expired(err error) bool {
+	return errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) ||
+		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) ||
+		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410)
+}
+
+// reupload asks the person's phone to upload the file of r again and answers the keys with its new place, which is
+// stored too. WhatsApp's servers keep a file for about two weeks, the phone as long as the person does. Without an
+// answer in UploadWait, or with a refusal, it answers ErrGone. One request runs at a time.
+func (a *Account) reupload(ctx context.Context, cli Client, r msgstore.Record) (*msgstore.MediaKeys, error) {
+	select {
+	case a.again <- struct{}{}:
+		defer func() { <-a.again }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	for len(a.uploads) > 0 {
+		<-a.uploads // a late answer to an earlier request names a place that may be gone again
+	}
+	left := 0
+	for _, s := range a.sources(cli, r.Msg.Chat, r.SenderJID) {
+		if err := cli.RequestUpload(ctx, &types.MessageInfo{ID: r.Msg.ID, MessageSource: s}, r.Keys.MediaKey); err != nil {
+			return nil, account.ErrUnavailable
+		}
+		left++
+	}
+	wait := time.NewTimer(a.lim.UploadWait)
+	defer wait.Stop()
+	for left > 0 {
+		select {
+		case e := <-a.uploads:
+			if e.MessageID != r.Msg.ID {
+				continue // a late answer for another file
+			}
+			left--
+			n, err := whatsmeow.DecryptMediaRetryNotification(e, r.Keys.MediaKey)
+			if err != nil || n.GetResult() != waMmsRetry.MediaRetryNotification_SUCCESS || n.GetDirectPath() == "" {
+				continue
+			}
+			k := *r.Keys
+			k.DirectPath = n.GetDirectPath()
+			a.updateMessage(r.Msg.Chat, r.Msg.ID, func(s *msgstore.Record) bool {
+				if s.Keys == nil {
+					return false // deleted meanwhile
+				}
+				s.Keys = &k
+				return true
+			})
+			return &k, nil
+		case <-wait.C:
+			return nil, account.ErrGone
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return nil, account.ErrGone
+}
+
 // download fetches a stored media item into memory, at most maxBytes: refused by its declared size first, then the
-// download itself is capped. The buffer is sized by the declared length, so it does not grow by doubling.
+// download itself is capped. The buffer is sized by the declared length, so it does not grow by doubling. A file
+// WhatsApp's servers do not keep any more is asked of the phone (reupload).
 func (a *Account) download(ctx context.Context, r msgstore.Record, maxBytes int64) (account.Media, error) {
 	if maxBytes <= 0 || r.Keys.FileLength > uint64(maxBytes) {
 		return account.Media{}, account.ErrTooLarge
@@ -223,19 +284,29 @@ func (a *Account) download(ctx context.Context, r msgstore.Record, maxBytes int6
 	if err != nil {
 		return account.Media{}, err
 	}
-	f := newMemFileSized(maxBytes+mediaSlack, int64(r.Keys.FileLength)+mediaSlack) //nolint:gosec // G115: at most maxBytes
-	if err := cli.Download(ctx, storedMedia{r.Keys}, f); err != nil {
+	fetch := func() ([]byte, error) {
+		f := newMemFileSized(maxBytes+mediaSlack, int64(r.Keys.FileLength)+mediaSlack) //nolint:gosec // G115: at most maxBytes
+		err := cli.Download(ctx, storedMedia{r.Keys}, f)
+		return f.Bytes(), err
+	}
+	data, err := fetch()
+	if expired(err) {
+		if r.Keys, err = a.reupload(ctx, cli, r); err != nil {
+			return account.Media{}, err
+		}
+		data, err = fetch()
+	}
+	if err != nil {
 		switch {
 		case errors.Is(err, errCap):
 			return account.Media{}, account.ErrTooLarge
-		case errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404), errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410):
-			return account.Media{}, account.ErrNotFound
+		case expired(err):
+			return account.Media{}, account.ErrGone
 		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 			return account.Media{}, err
 		}
 		return account.Media{}, account.ErrUnavailable
 	}
-	data := f.Bytes()
 	if int64(len(data)) > maxBytes {
 		return account.Media{}, account.ErrTooLarge
 	}

@@ -70,6 +70,17 @@ type Record struct {
 	SenderJID string `json:"sj,omitempty"`
 	// Keys are the attachment's download keys.
 	Keys *MediaKeys `json:"mk,omitempty"`
+	// Raw is a message of the kind MsgOther as WhatsApp sent it, for a later version that can read it; bounded by the
+	// worker, and absent from records of versions before 1.2.1.
+	Raw []byte `json:"raw,omitempty"`
+	// Twin is set on another version of a picture or video (its HD copy) that is shown because the original is not
+	// stored: the original's id, or "?" when the message did not name it.
+	Twin string `json:"tw,omitempty"`
+	// Twins are the other versions of this picture or video that are left out for it: the id of one by its kind.
+	Twins map[string]string `json:"tws,omitempty"`
+	// Asked is how far the person's phone was asked to send the message again: 1 for the history around it, 2 for the
+	// message itself too. It is not asked twice in one way.
+	Asked int `json:"ask,omitempty"`
 }
 
 // Chat is one stored chat. Its name parts are kept apart so a later source does not overwrite a better one.
@@ -422,6 +433,14 @@ func (s *Store) GetMessage(ctx context.Context, chat, id string) (Record, error)
 		return Record{}, ErrOpen
 	}
 	return r, nil
+}
+
+// DeleteMessage removes one message, if it is stored.
+func (s *Store) DeleteMessage(ctx context.Context, chat, id string) error {
+	if err := s.b.del(ctx, CollMessages, s.docID(s.lookup("msg", chat, id))); err != nil {
+		return backendErr(err)
+	}
+	return nil
 }
 
 // Messages answers a chat's messages, newest first: at most limit (0: all), only older than before when set.

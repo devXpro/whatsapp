@@ -20,6 +20,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/types/events"
 	"go.uber.org/zap"
 
 	"github.com/devXpro/whatsapp/internal/account"
@@ -54,6 +55,9 @@ type Limits struct {
 	SyncIdle          time.Duration // Syncing ends after this long without a history blob
 	AttachURL         int64         // an attachment fetched from a link (account.MaxAttachURL)
 	FetchTimeout      time.Duration // the whole fetch of an attachment link
+	AskWait           time.Duration // before the phone is asked for lost messages, and for its answers
+	AskPace           time.Duration // between two requests to the phone
+	UploadWait        time.Duration // for a file the phone is asked to upload again
 }
 
 // DefaultLimits are the production limits.
@@ -69,6 +73,9 @@ var DefaultLimits = Limits{
 	SyncIdle:          2 * time.Minute,
 	AttachURL:         account.MaxAttachURL,
 	FetchTimeout:      2 * time.Minute,
+	AskWait:           time.Minute,
+	AskPace:           2 * time.Second,
+	UploadWait:        25 * time.Second,
 }
 
 // Deps is what New needs; tests pass fakes.
@@ -98,6 +105,7 @@ type Account struct {
 	lim Limits
 	log *zap.Logger
 	ctx context.Context // the worker's life, with logx's zerolog in it
+	end <-chan struct{} // closed when the worker ends
 
 	mu            sync.Mutex
 	st            account.Status
@@ -119,8 +127,12 @@ type Account struct {
 	idx  *index
 	// bulk is held by the one download of a link or of a media item to send again that runs (up to AttachURL each).
 	bulk chan struct{}
+	// again is held by the one request to the phone for a file (reupload) that runs; uploads brings the answers.
+	again   chan struct{}
+	uploads chan *events.MediaRetry
 
 	groupEvents atomic.Int64 // group membership events seen, so a group refresh never undoes a newer one
+	asked       atomic.Int64 // the client generation askAgain runs or is through for; one cut off starts anew
 }
 
 var _ account.Account = (*Account)(nil)
@@ -202,13 +214,23 @@ func New(ctx context.Context, d Deps) (*Account, error) {
 	if d.Limits.FetchTimeout > 0 {
 		lim.FetchTimeout = d.Limits.FetchTimeout
 	}
+	if d.Limits.AskWait > 0 {
+		lim.AskWait = d.Limits.AskWait
+	}
+	if d.Limits.AskPace > 0 {
+		lim.AskPace = d.Limits.AskPace
+	}
+	if d.Limits.UploadWait > 0 {
+		lim.UploadWait = d.Limits.UploadWait
+	}
 	if d.Fetch == nil {
 		d.Fetch = netguard.PublicClient(nil, lim.FetchTimeout)
 	}
 	setGlobals(d.Retention)
 	log := orNop(d.Log)
-	a := &Account{d: d, lim: lim, log: log, ctx: logx.WithZerolog(context.WithoutCancel(ctx), log),
-		hist: make(chan histJob, 64), idx: newIndex(lim.IndexBytes), bulk: make(chan struct{}, 1)}
+	a := &Account{d: d, lim: lim, log: log, ctx: logx.WithZerolog(context.WithoutCancel(ctx), log), end: ctx.Done(),
+		hist: make(chan histJob, 64), idx: newIndex(lim.IndexBytes), bulk: make(chan struct{}, 1),
+		again: make(chan struct{}, 1), uploads: make(chan *events.MediaRetry, 8)}
 
 	dev, err := d.Devices.GetDevice(ctx)
 	if err != nil {

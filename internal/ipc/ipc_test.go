@@ -172,7 +172,7 @@ func TestErrorCodes(t *testing.T) {
 	for _, want := range []error{
 		account.ErrNotPaired, account.ErrAlreadyPaired, account.ErrLoggedOut, account.ErrBanned,
 		account.ErrOutdated, account.ErrNotFound, account.ErrNotAllowed, account.ErrTooLarge,
-		account.ErrInvalidPhone, account.ErrRateLimited, account.ErrUnavailable, ErrInternal,
+		account.ErrInvalidPhone, account.ErrRateLimited, account.ErrUnavailable, account.ErrGone, ErrInternal,
 		context.Canceled, context.DeadlineExceeded,
 	} {
 		f := &fakeAccount{status: func(context.Context) (account.Status, error) {

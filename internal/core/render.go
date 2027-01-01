@@ -127,7 +127,7 @@ type chatItem struct {
 	Archived bool     `json:"archived,omitempty"`
 }
 
-// message is one message in the JSON answers. Its strings, but the time, the ids, the refs and the kinds, are
+// message is one message in the JSON answers. Its strings, but the time, the ids, the refs, the kinds and raw types, are
 // written by others: from (a name anyone can choose; "~Name" is the sender's own choice, not a saved contact), text
 // and the media's file name. They are escaped (reveal) and bounded (shown). Only from_me marks the person's own
 // messages.
@@ -138,7 +138,8 @@ type message struct {
 	FromMe    bool     `json:"from_me,omitempty"`
 	From      string   `json:"from,omitempty"`
 	FromPhone string   `json:"from_phone,omitempty"`
-	Kind      string   `json:"kind,omitempty"` // absent for a plain text
+	Kind      string   `json:"kind,omitempty"`     // absent for a plain text
+	RawType   string   `json:"raw_type,omitempty"` // what a message of the kind "other" is, in WhatsApp's own field names
 	ReplyTo   string   `json:"reply_to,omitempty"`
 	Forwarded bool     `json:"forwarded,omitempty"`
 	Edited    bool     `json:"edited,omitempty"`
@@ -175,6 +176,7 @@ func (s *Service) message(m account.Message) message {
 	if m.Kind != account.MsgText && m.Kind != "" {
 		out.Kind = string(m.Kind)
 	}
+	out.RawType = shownName(m.RawType)
 	if md := m.Media; md != nil && md.Ref != "" {
 		out.Media = &media{Ref: md.Ref, MIME: shownName(md.Mime), Size: md.Size, Name: shownName(md.FileName), W: md.Width,
 			H: md.Height, Seconds: md.Seconds}

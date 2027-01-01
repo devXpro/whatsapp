@@ -9,6 +9,7 @@ import (
 	"math"
 	"time"
 
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/types"
@@ -61,6 +62,9 @@ func (a *Account) processHistory(j histJob) {
 			a.log.Warn("worker: deleting a history blob from the server failed")
 		}
 		cancel()
+	}
+	if j.n.GetSyncType() == waE2E.HistorySyncType_ON_DEMAND {
+		return
 	}
 	a.mu.Lock()
 	a.syncingLocked()
@@ -208,6 +212,7 @@ func (a *Account) applyPushNames(cli Client, raw []byte) {
 // applyConversation keeps one conversation of a blob (its bytes): its chat and its newest HistoryPerChat messages
 // inside the retention window, decoded one at a time and handed to whatsmeow (their secrets) in batches. A
 // conversation whose fields other than the messages are over historyItemCost, or that does not decode, is dropped.
+// One the phone sent on demand (askAgain) only fills lost messages; the chat and the others stay as they are.
 func (a *Account) applyConversation(cli Client, st *waHistorySync.HistorySync_HistorySyncType, raw []byte) {
 	convDesc := (&waHistorySync.Conversation{}).ProtoReflect().Descriptor()
 	if _, ok := decodedCost(convDesc, raw, convMessages, historyItemCost); !ok {
@@ -238,6 +243,7 @@ func (a *Account) applyConversation(cli Client, st *waHistorySync.HistorySync_Hi
 	picked := pickMessages(raw, a.lim.HistoryPerChat, func(ts int64) bool {
 		return a.d.Retention <= 0 || now.Sub(time.Unix(ts, 0)) < a.d.Retention
 	})
+	onDemand := st != nil && *st == waHistorySync.HistorySync_ON_DEMAND
 	stored := 0
 	first := true
 	var batch []*waWeb.WebMessageInfo
@@ -262,6 +268,10 @@ func (a *Account) applyConversation(cli Client, st *waHistorySync.HistorySync_Hi
 			if jid.Server == types.HiddenUserServer && ref != jid.String() {
 				ev.Info.Chat, _ = types.ParseJID(ref)
 			}
+			if onDemand {
+				a.fill(ev)
+				continue
+			}
 			a.storeEvent(ev, false)
 			stored++
 		}
@@ -285,7 +295,9 @@ func (a *Account) applyConversation(cli Client, st *waHistorySync.HistorySync_Hi
 	if first || len(batch) > 0 {
 		flush()
 	}
-	a.keepChat(ref, conv, stored > 0, now)
+	if !onDemand {
+		a.keepChat(ref, conv, stored > 0, now)
+	}
 }
 
 // keepChat updates the chat of a history conversation: names, unread, archived, muted, and its last time when the

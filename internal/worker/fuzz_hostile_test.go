@@ -117,6 +117,9 @@ func FuzzConvertMessage(f *testing.F) {
 		if err := proto.Unmarshal(raw, m); err != nil {
 			return
 		}
+		if s := outline(m); len(s) > maxOutline+len("…") || !utf8.ValidString(s) {
+			t.Fatalf("an outline of %d bytes: %q", len(s), s)
+		}
 		cv := convertMessage(m)
 		for _, s := range []string{cv.c.text} {
 			if len(s) > maxTextBytes || !utf8.ValidString(s) {

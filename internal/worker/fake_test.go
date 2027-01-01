@@ -33,6 +33,19 @@ type sentCall struct {
 	id  types.MessageID
 }
 
+type pageAsk struct {
+	chat   types.JID
+	before string
+	fromMe bool
+	at     time.Time
+	count  int
+}
+
+type messageAsk struct {
+	chat, sender types.JID
+	id           string
+}
+
 type markCall struct {
 	ids    []types.MessageID
 	chat   types.JID
@@ -81,6 +94,14 @@ type fakeClient struct {
 	deleted   int
 
 	panicOnPN any // PNForLID panics with this value when set
+
+	pages  []pageAsk    // RequestHistory calls
+	asks   []messageAsk // RequestMessage calls
+	askErr error        // of every request to the phone
+	idErr  error        // of RequestMessage
+
+	uploadAsks []types.MessageInfo     // RequestUpload calls
+	onUpload   func(types.MessageInfo) // the phone's answer to one
 
 	parser *whatsmeow.Client
 }
@@ -264,6 +285,43 @@ func (f *fakeClient) PNForLID(_ context.Context, l types.JID) (types.JID, bool) 
 	return pn, ok
 }
 
+func (f *fakeClient) LIDForPN(_ context.Context, pn types.JID) (types.JID, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for l, p := range f.lids {
+		if p == pn {
+			return l, true
+		}
+	}
+	return types.EmptyJID, false
+}
+
+func (f *fakeClient) RequestHistory(_ context.Context, before *types.MessageInfo, count int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pages = append(f.pages, pageAsk{chat: before.Chat, before: before.ID, fromMe: before.IsFromMe, at: before.Timestamp,
+		count: count})
+	return f.askErr
+}
+
+func (f *fakeClient) RequestMessage(_ context.Context, chat, sender types.JID, id types.MessageID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.asks = append(f.asks, messageAsk{chat: chat, sender: sender, id: id})
+	return errors.Join(f.askErr, f.idErr)
+}
+
+func (f *fakeClient) RequestUpload(_ context.Context, m *types.MessageInfo, _ []byte) error {
+	f.mu.Lock()
+	f.uploadAsks = append(f.uploadAsks, *m)
+	cb, err := f.onUpload, f.askErr
+	f.mu.Unlock()
+	if cb != nil {
+		go cb(*m)
+	}
+	return err
+}
+
 func (f *fakeClient) UpdateVersion(context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -347,7 +405,7 @@ func newHarness(t *testing.T, paired bool, opts ...opt) *harness {
 			h.mu.Unlock()
 			return f
 		},
-		Limits: Limits{QRWait: 2 * time.Second, SyncIdle: time.Hour}}
+		Limits: Limits{QRWait: 2 * time.Second, SyncIdle: time.Hour, UploadWait: 50 * time.Millisecond}}
 	for _, o := range opts {
 		o(&d)
 	}

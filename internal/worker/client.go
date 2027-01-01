@@ -66,6 +66,17 @@ type Client interface {
 	Contact(ctx context.Context, jid types.JID) (types.ContactInfo, bool)
 	// PNForLID maps a LID to its phone JID when known.
 	PNForLID(ctx context.Context, lid types.JID) (types.JID, bool)
+	// LIDForPN maps a phone JID to its LID when known.
+	LIDForPN(ctx context.Context, pn types.JID) (types.JID, bool)
+	// RequestHistory asks the person's own phone for the count messages of a chat before the given one. The answer, if
+	// any, is a history blob of the type ON_DEMAND. Nobody but the phone sees it.
+	RequestHistory(ctx context.Context, before *types.MessageInfo, count int) error
+	// RequestMessage asks the person's own phone to send one message again; sender is empty for the person's own. The
+	// answer, if any, is a message event with UnavailableRequestID set. Nobody but the phone sees it.
+	RequestMessage(ctx context.Context, chat, sender types.JID, id types.MessageID) error
+	// RequestUpload asks the person's own phone to upload the file of a message again. The answer, if any, is an
+	// events.MediaRetry. Nobody but the phone sees it.
+	RequestUpload(ctx context.Context, m *types.MessageInfo, mediaKey []byte) error
 	// UpdateVersion fetches the current WhatsApp Web version and announces it from the next connect.
 	UpdateVersion(ctx context.Context) error
 }
@@ -210,6 +221,29 @@ func (c *waClient) PNForLID(ctx context.Context, lid types.JID) (types.JID, bool
 		return types.EmptyJID, false
 	}
 	return pn, true
+}
+
+func (c *waClient) LIDForPN(ctx context.Context, pn types.JID) (types.JID, bool) {
+	st := c.cli.Store
+	if st == nil || st.LIDs == nil {
+		return types.EmptyJID, false
+	}
+	lid, err := st.LIDs.GetLIDForPN(ctx, pn)
+	if err != nil || lid.IsEmpty() {
+		return types.EmptyJID, false
+	}
+	return lid, true
+}
+func (c *waClient) RequestHistory(ctx context.Context, before *types.MessageInfo, count int) error {
+	_, err := c.cli.SendPeerMessage(ctx, c.cli.BuildHistorySyncRequest(before, count))
+	return err
+}
+func (c *waClient) RequestMessage(ctx context.Context, chat, sender types.JID, id types.MessageID) error {
+	_, err := c.cli.SendPeerMessage(ctx, c.cli.BuildUnavailableMessageRequest(chat, sender, id))
+	return err
+}
+func (c *waClient) RequestUpload(ctx context.Context, m *types.MessageInfo, mediaKey []byte) error {
+	return c.cli.SendMediaRetryReceipt(ctx, m, mediaKey)
 }
 
 // UpdateVersion asks web.whatsapp.com for the current version through the guarded client (update.go:32; never

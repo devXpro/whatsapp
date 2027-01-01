@@ -1,11 +1,13 @@
 package worker
 
 import (
+	"cmp"
 	"fmt"
 	"strings"
 	"unicode/utf8"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/devXpro/whatsapp/internal/account"
@@ -29,6 +31,7 @@ type action int
 
 const (
 	actSkip   action = iota // nothing to keep (reactions, receipts of polls, key distribution...)
+	actHide                 // the empty parent of an album: its pictures are messages of their own
 	actStore                // a new message
 	actRevoke               // the sender deleted the message target
 	actEdit                 // the sender edited the message target; c is the new content
@@ -38,7 +41,8 @@ const (
 type converted struct {
 	act    action
 	c      content
-	target string // the message id a revoke or an edit applies to
+	target string // the message id a revoke or an edit applies to, or a twin's original, when the twin names it
+	twin   string // which other version of a picture or video sent just before it is this (twinKind); "" for none
 }
 
 // ignorable are the fields of a Message that carry no content a person reads.
@@ -50,11 +54,46 @@ var ignorable = map[protoreflect.Name]bool{
 	"messageHistoryMetadata": true,
 }
 
-// convertMessage decides what a (whatsmeow-unwrapped) message does.
+// unwrap opens the wrappers around a message, in any order: the library's own, which it opens once by itself, and the
+// one the HD copy of a picture comes in. of is what WhatsApp says the message belongs to, if anything.
+func unwrap(m *waE2E.Message) (in *waE2E.Message, of *waE2E.MessageAssociation) {
+	for {
+		of = cmp.Or(m.GetMessageContextInfo().GetMessageAssociation(), of)
+		in = events.UnwrapMessage(m)
+		if c := in.GetAssociatedChildMessage().GetMessage(); c != nil {
+			in = c
+		}
+		if in == m {
+			return in, of
+		}
+		m = in
+	}
+}
+
+// twinKind names which other version of a picture or video that is a message of its own the unwrapped message m is: its
+// HD copy, the video of a live photo; "" for none. What comes from the phone's history is marked on the picture only.
+func twinKind(m *waE2E.Message, of *waE2E.MessageAssociation) string {
+	if m.ImageMessage == nil && m.VideoMessage == nil {
+		return ""
+	}
+	paired := cmp.Or(m.GetImageMessage().GetContextInfo().GetPairedMediaType(),
+		m.GetVideoMessage().GetContextInfo().GetPairedMediaType()).String()
+	if strings.HasSuffix(paired, "_CHILD") {
+		return paired
+	}
+	t := of.GetAssociationType()
+	if t == waE2E.MessageAssociation_MOTION_PHOTO || strings.HasSuffix(t.String(), "_DUAL_UPLOAD") {
+		return t.String()
+	}
+	return ""
+}
+
+// convertMessage decides what a message does.
 func convertMessage(m *waE2E.Message) converted {
 	if m == nil {
 		return converted{}
 	}
+	m, of := unwrap(m)
 	if p := m.GetProtocolMessage(); p != nil {
 		switch p.GetType() {
 		case waE2E.ProtocolMessage_REVOKE:
@@ -70,8 +109,15 @@ func convertMessage(m *waE2E.Message) converted {
 		}
 		return converted{}
 	}
+	if m.AlbumMessage != nil {
+		return converted{act: actHide}
+	}
 	if c, ok := messageContent(m); ok {
-		return converted{act: actStore, c: c}
+		cv := converted{act: actStore, c: c, twin: twinKind(m, of)}
+		if cv.twin != "" {
+			cv.target = of.GetParentMessageKey().GetID()
+		}
+		return cv
 	}
 	return converted{}
 }
@@ -187,6 +233,18 @@ func messageContent(m *waE2E.Message) (content, bool) {
 			names = append(names, c.GetDisplayName())
 		}
 		return content{kind: account.MsgContact, text: clip(strings.Join(names, ", ")), ci: x.GetContextInfo()}, true
+	case m.TemplateMessage != nil:
+		if c, ok := templateContent(m.GetTemplateMessage()); ok {
+			return c, true
+		}
+	case m.InteractiveMessage != nil:
+		if c, ok := interactiveContent(m.GetInteractiveMessage()); ok {
+			return c, true
+		}
+	case m.ButtonsMessage != nil:
+		if c, ok := buttonsContent(m.GetButtonsMessage()); ok {
+			return c, true
+		}
 	}
 	for _, p := range []*waE2E.PollCreationMessage{m.GetPollCreationMessage(), m.GetPollCreationMessageV2(),
 		m.GetPollCreationMessageV3(), m.GetPollCreationMessageV5(), m.GetPollCreationMessageV6()} {
@@ -209,17 +267,21 @@ func messageContent(m *waE2E.Message) (content, bool) {
 	return content{}, false
 }
 
-// hasContent tells whether m sets a field beyond the ones that carry nothing to read.
+// hasContent tells whether m sets a field beyond the ones that carry nothing to read, or only ones newer than the
+// library: a type it does not know yet.
 func hasContent(m *waE2E.Message) bool {
-	found := false
+	found, service := false, false
 	m.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, _ protoreflect.Value) bool {
-		if !ignorable[fd.Name()] {
+		switch {
+		case !ignorable[fd.Name()]:
 			found = true
 			return false
+		case fd.Name() != "messageContextInfo" && fd.Name() != "senderKeyDistributionMessage": // these come with any message
+			service = true
 		}
 		return true
 	})
-	return found
+	return found || (!service && len(m.ProtoReflect().GetUnknown()) > 0)
 }
 
 func place(name, addr string, lat, lng float64) string {

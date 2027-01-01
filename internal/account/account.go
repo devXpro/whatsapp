@@ -36,7 +36,8 @@ type Account interface {
 	// Search finds messages whose text or caption contains q.Text (case-insensitive), newest first.
 	Search(ctx context.Context, q SearchQuery) ([]Message, error)
 
-	// Media downloads one media item by its ref, refusing anything larger than maxBytes (ErrTooLarge).
+	// Media downloads one media item by its ref, refusing anything larger than maxBytes (ErrTooLarge). WhatsApp's servers
+	// keep a file for about two weeks; an older one comes from the person's phone, or not at all (ErrGone).
 	Media(ctx context.Context, ref string, maxBytes int64) (Media, error)
 
 	// Preview answers an image media item decoded and re-encoded inside the worker, its longer side at most
@@ -172,7 +173,7 @@ const (
 	MsgLocation MessageKind = "location"
 	MsgContact  MessageKind = "contact"
 	MsgPoll     MessageKind = "poll"
-	MsgOther    MessageKind = "other" // anything else, with a short Text describing it
+	MsgOther    MessageKind = "other" // anything else: RawType says what
 )
 
 // Message is one stored message.
@@ -185,6 +186,9 @@ type Message struct {
 	FromPhone string    `json:"from_phone,omitempty"`
 	FromMe    bool      `json:"from_me,omitempty"`
 	Time      time.Time `json:"time"`
+	// RawType names what a message of the kind MsgOther is: the fields it sets in WhatsApp's own format, nested. It never
+	// holds anything the sender wrote.
+	RawType string `json:"raw_type,omitempty"`
 	// Text is the text, or a media item's caption.
 	Text      string `json:"text,omitempty"`
 	ReplyTo   string `json:"reply_to,omitempty"` // the id of the message it answers
@@ -311,4 +315,5 @@ var (
 	ErrRateLimited   error = &Error{Code: "rate_limited"} // WhatsApp's own limit (e.g. 463 reachout timelock)
 	ErrUnavailable   error = &Error{Code: "unavailable"}  // the worker is down or restarting
 	ErrFull          error = &Error{Code: "full"}         // the hub runs as many workers as its admin allows
+	ErrGone          error = &Error{Code: "gone"}         // neither WhatsApp's servers nor the phone gave the file
 )

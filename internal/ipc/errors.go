@@ -33,7 +33,7 @@ var known = func() map[string]error {
 	for _, e := range []error{
 		account.ErrNotPaired, account.ErrAlreadyPaired, account.ErrLoggedOut, account.ErrBanned,
 		account.ErrOutdated, account.ErrNotFound, account.ErrNotAllowed, account.ErrTooLarge,
-		account.ErrInvalidPhone, account.ErrRateLimited, account.ErrUnavailable, ErrInternal, ErrURLChanged, ErrStorageFull,
+		account.ErrInvalidPhone, account.ErrRateLimited, account.ErrUnavailable, account.ErrGone, ErrInternal, ErrURLChanged, ErrStorageFull,
 	} {
 		var ae *account.Error
 		errors.As(e, &ae)

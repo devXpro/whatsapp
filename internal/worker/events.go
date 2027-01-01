@@ -3,10 +3,12 @@ package worker
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"time"
 	"unicode/utf8"
 
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 
@@ -87,6 +89,11 @@ func (a *Account) handle(gen int, evt any) {
 		a.onMessage(gen, e)
 	case *events.Receipt:
 		a.onReceipt(e)
+	case *events.MediaRetry:
+		select {
+		case a.uploads <- e:
+		default: // nobody waits for it
+		}
 	case *events.Contact:
 		if e.Action != nil {
 			name := e.Action.GetFullName()
@@ -141,6 +148,7 @@ func (a *Account) onConnected(gen int) {
 	cli := a.cli
 	a.mu.Unlock()
 	go a.refreshGroups(gen, cli)
+	go a.askAgain(gen, cli)
 }
 
 func (a *Account) onDisconnected(gen int) {
@@ -251,6 +259,10 @@ func (a *Account) current() Client {
 }
 
 func (a *Account) onMessage(gen int, e *events.Message) {
+	if e.UnavailableRequestID != "" {
+		a.fill(e) // the phone's answer to askAgain
+		return
+	}
 	if n := e.Message.GetProtocolMessage().GetHistorySyncNotification(); n != nil {
 		if !e.Info.IsFromMe {
 			return // history comes only from the person's own phone (message.go:954)
@@ -259,9 +271,11 @@ func (a *Account) onMessage(gen int, e *events.Message) {
 		if cli == nil {
 			return
 		}
-		a.mu.Lock()
-		a.syncingLocked()
-		a.mu.Unlock()
+		if n.GetSyncType() != waE2E.HistorySyncType_ON_DEMAND { // that is an answer to askAgain
+			a.mu.Lock()
+			a.syncingLocked()
+			a.mu.Unlock()
+		}
 		select {
 		case a.hist <- histJob{cli: cli, gen: gen, n: n}:
 		default:
@@ -394,21 +408,32 @@ func (a *Account) storeEvent(e *events.Message, live bool) {
 		return
 	}
 	cv := convertMessage(e.Message)
+	if cv.twin != "" {
+		a.writeMu.Lock()
+		shown := a.shown(chat, cv, e)
+		a.writeMu.Unlock()
+		if shown {
+			return
+		}
+	}
 	switch cv.act {
-	case actSkip:
+	case actSkip, actHide:
 		return
 	case actRevoke:
-		a.updateMessage(chat, cv.target, func(r *msgstore.Record) bool {
-			text := ""
-			if !a.sentBy(*r, e.Info.MessageSource) {
-				if !a.groupAdmin(chat, e.Info.MessageSource) {
-					return false
+		for _, id := range a.shownFor(chat, cv.target) {
+			a.updateMessage(chat, id, func(r *msgstore.Record) bool {
+				text := ""
+				if !a.sentBy(*r, e.Info.MessageSource) {
+					if !a.groupAdmin(chat, e.Info.MessageSource) {
+						return false
+					}
+					text = deletedByAdmin
 				}
-				text = deletedByAdmin
-			}
-			r.Msg.Deleted, r.Msg.Text, r.Msg.Media, r.Keys = true, text, nil, nil
-			return true
-		})
+				r.Msg.Deleted, r.Msg.Text, r.Msg.Media, r.Keys = true, text, nil, nil
+				r.Msg.RawType, r.Raw = "", nil
+				return true
+			})
+		}
 		return
 	case actEdit:
 		a.updateMessage(chat, cv.target, func(r *msgstore.Record) bool {
@@ -420,7 +445,7 @@ func (a *Account) storeEvent(e *events.Message, live bool) {
 		})
 		return
 	}
-	r := a.record(e, chat, cv.c)
+	r := a.record(e, chat, cv)
 	a.writeMu.Lock()
 	defer a.writeMu.Unlock()
 	// A message id is the sender's choice: another sender's message with the same id never replaces the stored one.
@@ -457,8 +482,80 @@ func (a *Account) storeEvent(e *events.Message, live bool) {
 	a.putChatLocked(c)
 }
 
+const (
+	twinWindow = 10 * time.Minute // how long before its twin an original is looked for: the HD copy takes its time to upload
+	twinScan   = 200              // in at most so many messages
+	unnamed    = "?"              // msgstore.Record.Twin of a twin that does not name its original
+)
+
+// shown tells whether the picture or video that the twin e is another version of is stored: the message it names or,
+// when it names none, one its sender sent shortly before. One such picture stands for one twin of a kind, which it
+// remembers, so a twin whose own original is missing is not taken for another's. writeMu is held.
+func (a *Account) shown(chat string, cv converted, e *events.Message) bool {
+	original := func(r msgstore.Record) bool {
+		return (r.Msg.Kind == account.MsgImage || r.Msg.Kind == account.MsgVideo) && r.Twin == "" &&
+			r.Msg.ID != e.Info.ID && a.sentBy(r, e.Info.MessageSource)
+	}
+	if cv.target != "" {
+		r, err := a.d.Messages.GetMessage(a.ctx, chat, cv.target)
+		return err == nil && original(r)
+	}
+	rs, err := a.d.Messages.Messages(a.ctx, chat, e.Info.Timestamp.Add(time.Second), twinScan)
+	if err != nil {
+		return false
+	}
+	for _, r := range slices.Backward(rs) { // twins follow in the order of their originals
+		by := r.Twins[cv.twin]
+		if !original(r) || e.Info.Timestamp.Sub(r.Msg.Time) > twinWindow || (by != "" && by != e.Info.ID) ||
+			(r.Msg.Kind == cv.c.kind && !alike(r.Msg.Media, cv.c.media)) {
+			continue
+		}
+		if by == "" {
+			if r.Twins == nil {
+				r.Twins = map[string]string{}
+			}
+			r.Twins[cv.twin] = e.Info.ID
+			if err := a.d.Messages.PutMessage(a.ctx, r); err != nil {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// alike tells whether two pictures may be versions of one: WhatsApp scales them and keeps their proportions. A size
+// that is not known fits any.
+func alike(x, y *account.MediaInfo) bool {
+	if x == nil || y == nil || x.Width <= 0 || x.Height <= 0 || y.Width <= 0 || y.Height <= 0 {
+		return true
+	}
+	p, q := float64(x.Width)/float64(x.Height), float64(y.Width)/float64(y.Height)
+	return math.Abs(p-q) <= q/50
+}
+
+// shownFor answers the ids of the messages that show what the message id is: itself or, when it is not stored, the
+// twins that are shown in its place.
+func (a *Account) shownFor(chat, id string) []string {
+	if _, err := a.d.Messages.GetMessage(a.ctx, chat, id); !errors.Is(err, msgstore.ErrNotFound) {
+		return []string{id}
+	}
+	rs, err := a.d.Messages.Messages(a.ctx, chat, time.Time{}, twinScan)
+	if err != nil {
+		return nil
+	}
+	var ids []string
+	for _, r := range rs {
+		if r.Twin == id {
+			ids = append(ids, r.Msg.ID)
+		}
+	}
+	return ids
+}
+
 // record builds the stored record of a message.
-func (a *Account) record(e *events.Message, chat string, c content) msgstore.Record {
+func (a *Account) record(e *events.Message, chat string, cv converted) msgstore.Record {
+	c := cv.c
 	m := account.Message{ID: e.Info.ID, Chat: chat, Kind: c.kind, FromMe: e.Info.IsFromMe, Time: e.Info.Timestamp,
 		Text: c.text, Edited: e.IsEdit}
 	if m.Time.IsZero() {
@@ -474,6 +571,12 @@ func (a *Account) record(e *events.Message, chat string, c content) msgstore.Rec
 		m.Media = &mi
 	}
 	r := msgstore.Record{Msg: m, Keys: c.keys}
+	if cv.twin != "" {
+		r.Twin = firstNonEmpty(cv.target, unnamed)
+	}
+	if m.Kind == account.MsgOther {
+		r.Msg.RawType, r.Raw = rawOf(e)
+	}
 	if m.FromMe {
 		r.Msg.Ack = "sent"
 	} else {

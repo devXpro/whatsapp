@@ -299,7 +299,7 @@ func TestManifestMatchesTheModule(t *testing.T) {
 	assert.Empty(t, m.Forms, "no forms")
 	assert.True(t, m.PersonDelete)
 	assert.True(t, m.Usage)
-	assert.Equal(t, "1.2.0", m.Version)
+	assert.Equal(t, "1.2.1", m.Version)
 	assert.True(t, m.Requests, "the hub polls for the workers the module asks for")
 	require.Contains(t, m.Workers, hubworker.Kind)
 	assert.Equal(t, []string{"/whatsapp", "worker"}, m.Workers[hubworker.Kind].Command)

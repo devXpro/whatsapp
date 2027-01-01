@@ -108,6 +108,14 @@ func TestReadIsOldestFirstAndPages(t *testing.T) {
 	md := items[0]["media"].(map[string]any)
 	assert.Equal(t, "m:B1", md["ref"])
 	assert.Equal(t, "image", items[0]["kind"])
+	assert.NotContains(t, items[0], "raw_type", "only what cannot be shown says what it is")
+	a.AddMessage(account.Message{ID: "B2", Chat: bob, Kind: account.MsgOther, From: "Bob", Time: w.clock.now(),
+		Text: "unsupported message", RawType: "groupInviteMessage{contextInfo}"})
+	out, err = w.svc.Read(w.ctx(), w.c, bob, "", 1)
+	require.NoError(t, err)
+	_, items = lines(t, out)
+	assert.Equal(t, "other", items[0]["kind"])
+	assert.Equal(t, "groupInviteMessage{contextInfo}", items[0]["raw_type"])
 
 	_, err = w.svc.Read(w.ctx(), w.c, alice, "yesterday", 0)
 	refused(t, err, "bad_before")

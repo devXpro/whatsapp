@@ -385,7 +385,7 @@ func TestMedia(t *testing.T) {
 	f.mu.Lock()
 	delete(f.downloads, dp)
 	f.mu.Unlock()
-	if _, err := h.a.Media(ctx, ref, 1000); !errors.Is(err, account.ErrNotFound) {
+	if _, err := h.a.Media(ctx, ref, 1000); !errors.Is(err, account.ErrGone) {
 		t.Errorf("gone: %v", err)
 	}
 	f.mu.Lock()

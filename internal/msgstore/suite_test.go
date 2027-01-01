@@ -102,6 +102,24 @@ func runSuite(t *testing.T, open opener, raw func() [][]byte) {
 		if err := s.PutMessage(ctx, Record{}); err == nil {
 			t.Fatal("empty message stored")
 		}
+		// Delete: that message of that chat only, and once more is no error.
+		for range 2 {
+			if err := s.DeleteMessage(ctx, markerJID, "A2"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.DeleteMessage(ctx, markerJID, "G1"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.GetMessage(ctx, markerJID, "A2"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("a deleted message: %v", err)
+		}
+		if _, err := s.GetMessage(ctx, markerGroup, "G1"); err != nil {
+			t.Fatalf("a message of another chat went: %v", err)
+		}
+		if rs, _ := s.Messages(ctx, markerJID, time.Time{}, 0); len(rs) != 2 {
+			t.Fatalf("after a deletion: %v", ids(rs))
+		}
 	})
 
 	t.Run("retention", func(t *testing.T) {

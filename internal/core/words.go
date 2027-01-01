@@ -91,6 +91,10 @@ func (s *Service) refuse(ctx context.Context, a account.Account, err error) erro
 	case errors.Is(err, account.ErrTooLarge):
 		return &Error{Code: "too_large", Words: fmt.Sprintf("The file is too large: a link's file may have at most "+
 			"%d MB. Nothing was sent.", account.MaxAttachURL>>20)}
+	case errors.Is(err, account.ErrGone):
+		return &Error{Code: "gone", Words: "WhatsApp's servers keep a photo or file for about two weeks. This one is " +
+			"older, and the person's phone did not upload it again. Tell the person to open WhatsApp on the phone and " +
+			"try once more; what was deleted from the phone is gone."}
 	case errors.Is(err, account.ErrNotFound):
 		return &Error{Code: "not_found", Words: "There is no such chat, message or media among your WhatsApp " +
 			"chats. Take refs from whatsapp_chats, whatsapp_read or whatsapp_search."}

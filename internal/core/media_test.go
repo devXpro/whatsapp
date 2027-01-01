@@ -197,4 +197,7 @@ func TestMediaPreviewErrors(t *testing.T) {
 	a.SetErr(fake.MethodMedia, account.ErrNotFound)
 	_, err = w.svc.Media(w.ctx(), w.c, "text")
 	refused(t, err, "not_found")
+	a.SetErr(fake.MethodPreview, account.ErrGone)
+	_, err = w.svc.Media(w.ctx(), w.c, "text")
+	assert.Contains(t, refused(t, err, "gone"), "open WhatsApp on the phone")
 }
