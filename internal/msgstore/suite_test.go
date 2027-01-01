@@ -323,10 +323,10 @@ func runSuite(t *testing.T, open opener, raw func() [][]byte) {
 	})
 
 	t.Run("bad key", func(t *testing.T) {
-		if _, err := newStore(NewMemoryBackend(), "a", "b", []byte("short"), Options{}); err == nil {
+		if _, err := NewMemoryBackend().Open("a", "b", []byte("short"), Options{}); err == nil {
 			t.Fatal("a short key is accepted")
 		}
-		if _, err := newStore(NewMemoryBackend(), "", "b", key(1), Options{}); err == nil {
+		if _, err := NewMemoryBackend().Open("", "b", key(1), Options{}); err == nil {
 			t.Fatal("an unnamed person is accepted")
 		}
 	})

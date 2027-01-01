@@ -17,7 +17,6 @@ import (
 	"github.com/devXpro/whatsapp/internal/account"
 	"github.com/devXpro/whatsapp/internal/account/fake"
 	"github.com/devXpro/whatsapp/internal/core"
-	"github.com/devXpro/whatsapp/internal/supervisor"
 )
 
 // SR-W-M1: a person whose phone unlinked the device keeps the archive of that link in their worker, so their setup
@@ -38,31 +37,49 @@ func TestSR11LoggedOutKeepsTheSignOut(t *testing.T) {
 	w.noAccount()
 }
 
-// limitManager is the supervisor at its worker limit for a person with no worker yet: Peek finds nothing (no key)
-// and Get refuses with supervisor.ErrTooManyWorkers.
-type limitManager struct{ *fake.Manager }
+// refusing is the supervisor for a person with no device whose worker the hub does not start: Peek finds nothing (no
+// key), and the Account that Get answers fails with err.
+type refusing struct {
+	*fake.Manager
+	err error
+}
 
-func (limitManager) Peek(context.Context, string, string) (account.Account, bool, error) {
+func (refusing) Peek(context.Context, string, string) (account.Account, bool, error) {
 	return nil, false, nil
 }
 
-func (limitManager) Get(context.Context, string, string) (account.Account, error) {
-	return nil, supervisor.ErrTooManyWorkers
+func (m refusing) Get(context.Context, string, string) (account.Account, error) {
+	return downAccount{err: m.err}, nil
 }
 
-// SR-W-M2: when the module is at its worker limit, an attempt answers "unavailable" (try again in a minute), and
-// it uses none of the person's hourly codes, since no code was asked of WhatsApp.
-func TestSR11WorkerLimitKeepsTheCap(t *testing.T) {
-	w := newWorldWith(t, core.NewMemory(), func(c *core.Config) {
-		c.Manager = limitManager{c.Manager.(*fake.Manager)}
-	})
-	for range 2 * core.DefaultPairingsPerHour {
-		assert.Equal(t, unlinked(core.SetupUnavailable), w.put(map[string]string{core.FieldPhone: ownPhone}))
+// downAccount is an Account without a worker; anything but these two panics.
+type downAccount struct {
+	account.Account
+	err error
+}
+
+func (a downAccount) Status(context.Context) (account.Status, error) { return account.Status{}, a.err }
+
+func (a downAccount) Chats(context.Context, account.ChatFilter) ([]account.Chat, error) {
+	return nil, a.err
+}
+
+// SR-W-M2: when the hub gives no worker, an attempt says so (full, or try again in a minute) at the first step, and it
+// uses none of the person's hourly codes, since no code was asked of WhatsApp.
+func TestSR11NoWorkerKeepsTheCap(t *testing.T) {
+	for err, want := range map[error]string{account.ErrFull: core.SetupFull, account.ErrUnavailable: core.SetupUnavailable} {
+		w := newWorldWith(t, core.NewMemory(), func(c *core.Config) {
+			c.Manager = refusing{Manager: c.Manager.(*fake.Manager), err: err}
+		})
+		for range 2 * core.DefaultPairingsPerHour {
+			assert.Equal(t, unlinked(want), w.put(map[string]string{core.FieldPhone: ownPhone}))
+		}
+		assert.Equal(t, unlinked(""), w.get(), "a plain first step afterwards")
+		n, err := w.st.(*core.Memory).TakePairing(w.ctx(), acc, sub, w.clock.now(), 1)
+		require.NoError(t, err)
+		assert.True(t, n, "nothing was counted")
+		assert.Contains(t, w.logs.String(), "a person's worker cannot be had for a pairing")
 	}
-	n, err := w.st.(*core.Memory).TakePairing(w.ctx(), acc, sub, w.clock.now(), 1)
-	require.NoError(t, err)
-	assert.True(t, n, "nothing was counted")
-	assert.Contains(t, w.logs.String(), "a person's worker cannot be had for a pairing")
 }
 
 // SR-W-L4: the cap of codes per hour is kept in the Store, so a restart (an update, a redeploy) gives nobody more.

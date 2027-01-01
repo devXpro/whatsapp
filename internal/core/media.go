@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/devXpro/whatsapp/internal/account"
@@ -26,6 +25,9 @@ const (
 	MaxImageSide = 800
 	// maxMediaCalls bounds the whatsapp_media calls the whole module runs at once: each may hold a download in memory.
 	maxMediaCalls = 4
+	// maxPersonMedia is how many of them one person may hold: a worker that does not answer keeps its calls for
+	// fileTimeout, and the others must still get theirs.
+	maxPersonMedia = 2
 )
 
 // mediaSlots holds a slot per whatsapp_media call that runs, for the whole module.
@@ -66,7 +68,7 @@ func (s *Service) Media(ctx context.Context, c Caller, ref string) (MediaAnswer,
 		return MediaAnswer{}, &Error{Code: "bad_media_ref", Words: "ref is the ref of a message's media from " +
 			"whatsapp_read or whatsapp_search."}
 	}
-	release, err := mediaSlot(ctx)
+	release, err := s.mediaSlot(ctx, c)
 	if err != nil {
 		return MediaAnswer{}, err
 	}
@@ -115,15 +117,21 @@ func (s *Service) Media(ctx context.Context, c Caller, ref string) (MediaAnswer,
 // media answers and drafts carry it (the hook for render's own name escaping).
 func mediaName(s string) string { return shownName(s) }
 
-// mediaSlot takes one of the module's media slots; it waits up to callTimeout. Call the returned function when done.
-func mediaSlot(ctx context.Context) (func(), error) {
-	t := time.NewTimer(callTimeout)
-	defer t.Stop()
+// mediaSlot takes one of the module's media slots for c, who waits for one of their own first; it waits up to
+// callTimeout. Call the returned function when done.
+func (s *Service) mediaSlot(ctx context.Context, c Caller) (func(), error) {
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	own := s.person(c).media
 	select {
-	case mediaSlots <- struct{}{}:
-		return func() { <-mediaSlots }, nil
+	case own <- struct{}{}:
+		select {
+		case mediaSlots <- struct{}{}:
+			return func() { <-mediaSlots; <-own }, nil
+		case <-ctx.Done():
+			<-own
+		}
 	case <-ctx.Done():
-	case <-t.C:
 	}
 	return nil, &Error{Code: "busy", Words: "Too many photos and files are being fetched on this hub right now. Try " +
 		"again in a few seconds."}

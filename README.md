@@ -3,7 +3,7 @@
 A [Family Hub](https://github.com/devXpro/family-hub) module: your own WhatsApp in your assistant. Each person of a
 family links their own WhatsApp as a companion device (like WhatsApp Web) and reads, searches and sends messages
 through ChatGPT or Claude; nobody else, in the family or outside it, sees it. Connector URL:
-`https://<hub>/mcp/whatsapp`. Version 1.1.0 (`version` in `hub-module.yaml` and in `cmd/whatsapp/main.go`). It needs
+`https://<hub>/mcp/whatsapp`. Version 1.2.0 (`version` in `hub-module.yaml` and in `cmd/whatsapp/main.go`). It needs
 Family Hub v1.24.0 or later: the linking runs in the hub's own Setup, which shows the module's pairing code; the
 module has no tab of its own.
 
@@ -56,7 +56,8 @@ send anything without a prepared draft and your yes to that draft, and reading o
    device is called "Chrome (Mac OS)" in your list of linked devices. The Setup checks by itself (or tap **Check**)
    and says the code expired if it was not typed in time: send the number again for a new one. At most 5 codes an
    hour (kept across restarts of the module). A code that was not typed frees its place on the hub a minute or two
-   after it expired.
+   after it expired. If the hub runs as many WhatsApp accounts as it may, the Setup says so: its admin raises the
+   number (see [Deploy](#deploy)), then you send the number again.
 3. The Setup then shows WhatsApp as set up, and the module fills in your recent chats. For the first 24 hours it sends
    nothing.
 
@@ -81,26 +82,53 @@ tests check it. The details, with the threat model, are in [docs/SECURITY.md](do
   `whatsapp_mark_read`.
 - Messages it sends appear in the chat as yours, because they are.
 
+## How it runs
+
+```
+hub ── calls, MCP ──▶ main process ── database, keys
+ │                        ▲
+ └─ starts ─▶ worker ─────┘
+              one person ──▶ WhatsApp
+```
+
+- **The main process** answers the hub and the assistants, keeps the drafts, and is the only part with the database and
+  the module's key. It does not talk to WhatsApp.
+- **A worker** is a container of its own for one linked person. It holds that person's connection to WhatsApp. The main
+  process asks the hub for it, and the hub starts it from the module's image. The worker then connects to the main
+  process, gets that person's key over this connection, and reads and saves that person's records through it.
+- A worker runs as long as the person is linked. When it ends (a crash, an update of the module, a change of the
+  tunnel), the module asks for a new one, and the person stays linked. Messages sent meanwhile arrive once the new
+  one is connected.
+
 ## Deploy
 
-The hub's deployer builds the image from this repository (`Dockerfile`, vendored dependencies, no network) and runs
-it with the limits of `hub-module.yaml`: 1.5 GiB for the module and one worker process per linked person, at most 8
-at once (each about 30 to 60 MB once linked; an idle unlinked worker is about 18 MB, the main process about 21 MB,
-sized for 256 MiB). Each worker sets a soft Go memory limit of 160 MiB (`supervisor.WorkerMemoryLimit`, the
-container's limit less the main process, shared by 8): near it the garbage collector works harder, a backstop behind
-the history, image and attachment caps, not a hard cap. The image is about
-33 MB; it builds in under 1.5 minutes with about 0.5 GiB under the deployer's builder limits. The module needs the hub's Mongo, its KEK file and its JWKS like every module; there are no secrets of
-its own. Traffic to WhatsApp goes through the hub's WireGuard tunnel when the admin connects one: a home line keeps the
-account's address stable, which is better for the account than a data-centre address.
+The hub's deployer builds the image from this repository (`Dockerfile`, vendored dependencies, no network) and runs it
+with the limits of `hub-module.yaml`: 384 MiB for the main process and 384 MiB for each worker. A connected worker
+uses about 30 to 60 MB; 288 MiB is its soft memory limit, near which its garbage collector works harder. The image is
+about 33 MB; it builds in under 1.5 minutes with about 0.5 GiB under the deployer's builder limits. The module needs
+the hub's Mongo, its KEK file and its JWKS like every module; there are no secrets of its own.
+
+Two things are set in the hub, both optional:
+
+- **How many people can be linked at once.** Each linked person holds one of the module's sessions all the time. The
+  hub's admin sets **Sessions at once** on the module's page: 2 at first, at most 16. Set it to at least the number of
+  people who will link. A person above the limit is told so in the Setup; whoever is connected stays connected.
+- **Which line the traffic takes.** A family can send its own people's WhatsApp through its own WireGuard tunnel, for
+  example to its home router: the family's owner adds the tunnel under **Family internet** and ticks WhatsApp there.
+  Other families are not affected. A home line keeps the account's address stable, which is better for the account than
+  a data-centre address, and each family then has an address of its own. While the tunnel is down WhatsApp stops for
+  that family and never goes out by the server's own line (the kill switch is on by default). Changing the tunnel
+  replaces the workers; nobody has to link again. Without a tunnel the traffic leaves by the server's line, or by the
+  hub-wide tunnel if the admin routes the module there.
 
 ## Develop
 
 ```sh
 make test          # unit tests (WhatsApp is faked; no test touches the network)
 make integration   # the Mongo suites, in a throwaway mongo:8.0 container (WHATSAPP_TEST_MONGO names a server instead),
-                   # and the end-to-end test: the binary built with the e2e tag, real worker processes serving a fake
-                   # account (internal/e2efake), every tool over MCP, linking in the setup, sign-out, deletes, and
-                   # the marker checks
+                   # and the end-to-end tests: the binary built with the e2e tag, and a stand-in for the hub
+                   # (internal/hubsim) that starts the workers it asks for as local processes, which serve a fake
+                   # account (internal/e2efake). They need lsof and ps
 make lint          # golangci-lint
 make vuln          # govulncheck
 make vendor        # after a dependency change (then see docs/BUMP.md)

@@ -118,3 +118,9 @@ its release. The whatsmeow pin did not change.
 `github.com/devXpro/family-hub v1.24.0`, the released tag of the same commit c09f8689 as the entry above: only the
 module version in `go.mod`, `go.sum` and `vendor/modules.txt` changes, the vendored tree is the same. The whatsmeow pin
 did not change.
+
+## 2027-01-01: 64f7de68a738 -> 64f7de68a738: vendor only: the requests package of the family-hub contract
+
+`github.com/devXpro/family-hub/pkg/contract/requests` of the same v1.24.0, the module's side of the hub's requests
+channel: module 1.2.0 asks the hub for its workers over it. One file of the pinned version joins `vendor/`; `go.mod` and
+`go.sum` do not change. The whatsmeow pin did not change.

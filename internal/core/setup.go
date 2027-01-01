@@ -35,12 +35,22 @@ const (
 	SetupOutdated     = "outdated"       // WhatsApp refuses this version of the module
 	SetupLoggedOut    = "logged_out"     // the phone unlinked the device (or 14 days offline): link again
 	SetupUnavailable  = "unavailable"    // the person's worker cannot be reached now
+	SetupFull         = "full"           // the hub runs as many of the module's workers as its admin allows
 	SetupFailed       = "failed"         // anything else
 )
 
 // SetupErrors are every error code the setup answers, for the manifest's setup_errors.
 var SetupErrors = []string{SetupInvalidPhone, SetupCodeExpired, SetupTooManyCodes, SetupRateLimited, SetupBanned,
-	SetupOutdated, SetupLoggedOut, SetupUnavailable, SetupFailed}
+	SetupOutdated, SetupLoggedOut, SetupUnavailable, SetupFull, SetupFailed}
+
+// A person's worker is a container that the hub may have to start first: that takes 1 to 3 seconds, a slow one 15. The
+// hub waits 10 s for a GET of the setup and 90 s for a PUT (family-hub internal/gateway/caller.go), so a GET only
+// waits a little and a PUT waits for the start; both answer in time whatever happens.
+const (
+	getTimeout   = 8 * time.Second
+	putTimeout   = 80 * time.Second
+	startTimeout = 30 * time.Second
+)
 
 // SetupRefusal is a setup PUT the module does not take (the hub answers it 400 invalid): a key that is not the
 // phone. The code is the module's to show, never one to send.
@@ -50,7 +60,7 @@ func (e *SetupRefusal) Error() string { return "invalid: " + e.Message }
 
 // Setup is the setup of c as it is now. It never makes an Account.
 func (s *Service) Setup(ctx context.Context, c Caller) contract.SetupState {
-	return s.setupOf(c, s.look(ctx, c), "")
+	return s.setupOf(c, s.look(ctx, c, getTimeout), "")
 }
 
 // PutSetup takes a setup PUT of c: no phone re-reads the setup (the step "code" asks this while the phone is being
@@ -63,6 +73,9 @@ func (s *Service) PutSetup(ctx context.Context, c Caller, values map[string]stri
 			return contract.SetupState{}, &SetupRefusal{Message: "Only the phone is set here."}
 		}
 	}
+	came := s.now()
+	ctx, cancel := context.WithTimeout(ctx, putTimeout)
+	defer cancel()
 	raw, ok := values[FieldPhone]
 	switch {
 	case !ok:
@@ -70,12 +83,12 @@ func (s *Service) PutSetup(ctx context.Context, c Caller, values map[string]stri
 	case raw == "":
 		if err := s.Disconnect(ctx, c); err != nil {
 			s.log.Error("a person's WhatsApp could not be disconnected", zap.String("kind", errKind(err)))
-			return s.setupOf(c, s.look(ctx, c), SetupUnavailable), nil
+			return s.setupOf(c, s.look(ctx, c, getTimeout), SetupUnavailable), nil
 		}
 		return s.Setup(ctx, c), nil
 	}
-	v := s.look(ctx, c)
-	if v.down || (v.st.State != account.StateNotPaired && v.st.State != account.StateLoggedOut) {
+	v := s.look(ctx, c, startTimeout)
+	if v.down != nil || (v.st.State != account.StateNotPaired && v.st.State != account.StateLoggedOut) {
 		return s.setupOf(c, v, ""), nil
 	}
 	phone, ok := normalizePhone(strings.TrimSpace(raw))
@@ -90,11 +103,21 @@ func (s *Service) PutSetup(ctx context.Context, c Caller, values map[string]stri
 	case !ok:
 		return s.setupOf(c, v, SetupTooManyCodes), nil
 	}
-	a, err := s.mgr.Get(ctx, c.Acc, c.Sub)
-	if err != nil { // no worker for the person now (the module's worker limit, a restart): WhatsApp was not asked
+	a, err := s.started(ctx, c, came)
+	if err != nil { // no worker for the person now (the hub is full, a slow start): WhatsApp was not asked
 		s.log.Warn("a person's worker cannot be had for a pairing", zap.String("kind", errKind(err)))
-		s.giveBackPairing(ctx, c, at)
-		return s.setupOf(c, s.look(ctx, c), SetupUnavailable), nil
+		if errors.Is(err, errErased) { // not even the count stays
+			if err := s.st.DeletePerson(ctx, c.Acc, c.Sub); err != nil {
+				s.log.Warn("the count of a deleted person was not deleted; it expires", zap.String("kind", errKind(err)))
+			}
+		} else {
+			s.giveBackPairing(ctx, c, at)
+		}
+		code := SetupUnavailable
+		if errors.Is(err, account.ErrFull) {
+			code = SetupFull
+		}
+		return s.setupOf(c, s.look(ctx, c, getTimeout), code), nil
 	}
 	p, err := s.pair(ctx, a, phone)
 	if err != nil {
@@ -102,7 +125,7 @@ func (s *Service) PutSetup(ctx context.Context, c Caller, values map[string]stri
 			s.giveBackPairing(ctx, c, at)
 		}
 		code := s.pairError(err)
-		return s.setupOf(c, s.look(ctx, c), code), nil
+		return s.setupOf(c, s.look(ctx, c, getTimeout), code), nil
 	}
 	// The answer is the code WhatsApp just gave: a re-read could already see the phone accept it.
 	return s.setupOf(c, view{st: account.Status{State: account.StatePairing, Pairing: &p}}, ""), nil
@@ -114,9 +137,13 @@ func (s *Service) PutSetup(ctx context.Context, c Caller, values map[string]stri
 func (s *Service) setupOf(c Caller, v view, errCode string) contract.SetupState {
 	st := contract.SetupState{Fields: map[string]bool{FieldPhone: false, FieldCode: false}, Step: StepPhone}
 	switch {
-	case v.down: // perhaps linked: the person can still disconnect
+	case v.down != nil: // perhaps linked: the person can still disconnect
 		st.Configured, st.Fields[FieldPhone] = true, true
-		if errCode == "" {
+		switch {
+		case errCode != "":
+		case errors.Is(v.down, account.ErrFull):
+			errCode = SetupFull
+		default:
 			errCode = SetupUnavailable
 		}
 	case v.st.State == account.StatePairing:
@@ -176,6 +203,18 @@ func (s *Service) Disconnect(ctx context.Context, c Caller) error {
 	}
 	s.log.Info("a person disconnected their WhatsApp")
 	return nil
+}
+
+// started is c's Account once its worker is up, started for this call, which came at came, if need be.
+func (s *Service) started(ctx context.Context, c Caller, came time.Time) (account.Account, error) {
+	a, err := s.begin(ctx, c, came)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, startTimeout)
+	defer cancel()
+	_, err = a.Status(ctx)
+	return a, err
 }
 
 // pair asks WhatsApp for a pairing code of phone on a.
@@ -250,16 +289,18 @@ func normalizePhone(raw string) (string, bool) {
 type view struct {
 	a  account.Account // nil: never connected
 	st account.Status
-	// down is set when the Account or its status cannot be read now (the worker restarts).
-	down bool
+	// down is why the Account or its status cannot be read now (the worker restarts, the hub has no room for it).
+	down error
 }
 
-// look reads c's view without making an Account for them.
-func (s *Service) look(ctx context.Context, c Caller) view {
+// look reads c's view without making an Account for them. It waits at most wait for a worker that starts.
+func (s *Service) look(ctx context.Context, c Caller, wait time.Duration) view {
+	ctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
 	a, err := s.peek(ctx, c)
 	if err != nil {
 		s.log.Warn("a person's WhatsApp cannot be looked at", zap.String("kind", errKind(err)))
-		return view{down: true}
+		return view{down: err}
 	}
 	if a == nil {
 		return view{st: account.Status{State: account.StateNotPaired}}
@@ -267,7 +308,7 @@ func (s *Service) look(ctx context.Context, c Caller) view {
 	st, err := a.Status(ctx)
 	if err != nil {
 		s.log.Warn("a WhatsApp status cannot be read", zap.String("kind", errKind(err)))
-		return view{a: a, down: true}
+		return view{a: a, down: err}
 	}
 	if st.State == account.StatePairing && (st.Pairing == nil || !s.now().Before(st.Pairing.Expires)) {
 		st = account.Status{State: account.StateNotPaired, Since: st.Since} // a code past its time is no code
@@ -283,6 +324,7 @@ const (
 	DetailOutdated    = "WhatsApp refuses this version; the hub's admin has to update it."
 	DetailTrouble     = "WhatsApp is not working here right now; it retries by itself."
 	DetailUnavailable = "WhatsApp is not reachable on the hub right now."
+	DetailFull        = "The hub runs as many WhatsApp accounts as it may; its admin can allow more."
 	DetailNoDatabase  = "The database does not answer."
 )
 
@@ -293,9 +335,11 @@ func (s *Service) Status(ctx context.Context, c Caller) contract.Status {
 	if err := s.st.Ping(ctx); err != nil {
 		return contract.Status{Detail: DetailNoDatabase}
 	}
-	v := s.look(ctx, c)
+	v := s.look(ctx, c, getTimeout)
 	switch {
-	case v.down:
+	case errors.Is(v.down, account.ErrFull):
+		return contract.Status{Configured: true, Detail: DetailFull}
+	case v.down != nil:
 		return contract.Status{Configured: true, Detail: DetailUnavailable}
 	case v.st.State == account.StateNotPaired, v.st.State == account.StatePairing:
 		return contract.Status{}

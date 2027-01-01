@@ -3,108 +3,151 @@ package supervisor
 import (
 	"context"
 	"errors"
-	"fmt"
-	"io"
 	"net"
-	"os"
-	"os/signal"
-	"runtime/debug"
-	"syscall"
 	"time"
 
 	"go.uber.org/zap"
 
 	"github.com/devXpro/whatsapp/internal/account"
+	"github.com/devXpro/whatsapp/internal/hubworker"
 	"github.com/devXpro/whatsapp/internal/ipc"
+	"github.com/devXpro/whatsapp/internal/vault"
 )
 
-// WorkerFD is the worker's socket: the supervisor passes it as the first of cmd.ExtraFiles.
-const WorkerFD = 3
-
-// paramsTimeout bounds the wait for the params frame.
-const paramsTimeout = 30 * time.Second
-
-// closeTimeout bounds an Account's Close when the worker ends.
-const closeTimeout = 5 * time.Second
-
-// The memory sizing of the module (hub-module.yaml limits.memory). The container holds the main process and up to
-// DefaultMaxWorkers workers; each worker gets an equal share of what the main process leaves.
 const (
-	// ContainerMemory is the module's memory limit in hub-module.yaml: 1536 MiB.
-	ContainerMemory = 1536 << 20
-	// MainMemory is what the main process is sized for: the MCP and tab doors, drafts with inline files (at most 3
-	// of 700 KB per person), up to 4 media answers of 10 MiB in flight with their JSON, the IPC frames.
-	MainMemory = 256 << 20
-	// DefaultMaxWorkers caps the people with a worker at once.
-	DefaultMaxWorkers = 8
+	// linkTimeout is how long a created worker has to open both its links.
+	linkTimeout = 90 * time.Second
+	// paramsTimeout bounds the params to a worker that does not read.
+	paramsTimeout = 10 * time.Second
+	// keyTimeout bounds the read of a person's data key.
+	keyTimeout = 30 * time.Second
+	// lastWord is how long the account link may outlive the records link, for the goodbye of a worker that stops.
+	lastWord = time.Second
 )
 
-// WorkerMemoryLimit is the soft memory limit (runtime/debug.SetMemoryLimit) a worker process sets before it opens
-// the person's account: (ContainerMemory - MainMemory) / DefaultMaxWorkers = 160 MiB. Near it the garbage collector
-// runs more often, so that a burst is given back early instead of growing the heap. A worker's bursts are bounded
-// below it: one history blob at a time (at most 64 MiB decompressed, held once at its exact size), one image decode at
-// a time (internal/preview: at most 96 MiB by a conservative estimate), one link or media item to send at a time (at
-// most 32 MiB, in a buffer of its size, plus whatsmeow's encrypted copy), on a base of about 30 to 60 MB. It is a
-// backstop, not a hard cap: a worker that still needs more goes past it, and the container's limit is what stops it.
-// 0 or less leaves the Go runtime's default (none); tests may change it before RunWorker.
-var WorkerMemoryLimit int64 = (ContainerMemory - MainMemory) / DefaultMaxWorkers
+var (
+	errNoLinks = errors.New("supervisor: the worker opened no links in time")
+	errNoKey   = errors.New("supervisor: the person has no data key")
+)
 
-// RunWorker is the worker subcommand: it reads the params from the socket at fd, opens the person's Account with
-// open and serves it until the socket closes (the main process stopped it or died) or SIGTERM. When the Account
-// is an io.Closer it is closed (bounded) on the way out. log (nil: none) is the worker's own redacting logger;
-// RunWorker logs no error text of the opener, only its type.
-func RunWorker(ctx context.Context, fd uintptr, open account.Opener, log *zap.Logger) error {
-	if log == nil {
-		log = zap.NewNop()
-	}
-	if WorkerMemoryLimit > 0 {
-		debug.SetMemoryLimit(WorkerMemoryLimit)
-	}
-	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, os.Interrupt)
-	defer stop()
+// releasedError ends a worker that the hub wants gone, for reason (contract.Release...).
+type releasedError struct{ reason string }
 
-	f := os.NewFile(fd, "ipc")
-	if f == nil {
-		return errors.New("supervisor: the worker has no socket")
-	}
-	conn, err := net.FileConn(f)
-	_ = f.Close()
+func (e *releasedError) Error() string { return "supervisor: the hub released the worker: " + e.reason }
+
+// worker is one person's running worker: its container and both its links.
+type worker struct {
+	*container
+	client *ipc.Client   // the account link
+	exited chan struct{} // closed once both links are gone: from then on nothing of this worker reaches the records
+}
+
+// start asks the hub for a worker for the person of sl and hands it their params over its links. On an error nothing of
+// it is left, at the hub neither.
+func (s *Supervisor) start(ctx context.Context, sl *slot) (*worker, error) {
+	c, err := s.fleet.create(ctx, sl.who)
 	if err != nil {
-		return errors.New("supervisor: the worker's fd is not a socket")
+		return nil, err
 	}
-	defer func() { _ = conn.Close() }()
+	w, err := s.connect(ctx, sl, c)
+	if err != nil {
+		s.fleet.remove(c.ID)
+		return nil, err
+	}
+	return w, nil
+}
 
-	_ = conn.SetReadDeadline(time.Now().Add(paramsTimeout))
-	p, err := ipc.ReadParams(conn)
-	_ = conn.SetReadDeadline(time.Time{})
+// connect waits for the links of c, the worker the hub made for the person of sl, and makes them that person's: their
+// data key goes out on the account link, and the records link gets their records. Nothing the worker sent takes part in
+// that.
+func (s *Supervisor) connect(ctx context.Context, sl *slot, c *container) (*worker, error) {
+	pair, err := s.cfg.Links.Expect(c.Created)
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case <-pair.Open():
+		err = s.sendParams(ctx, sl, pair)
+	case reason := <-c.released:
+		err = &releasedError{reason: reason}
+	case <-s.cfg.clock.After(linkTimeout):
+		err = errNoLinks
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	if err != nil {
+		pair.Close()
+		return nil, err
+	}
+	acct, recs := pair.Conns()
+	w := &worker{container: c, client: ipc.NewClient(acct), exited: make(chan struct{})}
+	go s.attend(w, sl.who, recs) //nolint:gosec // G118: the worker outlives its start; its links end it
+	return w, nil
+}
+
+// sendParams sends the worker of pair the params of the person of sl. The data key is read only now: a person whose
+// worker never came gets none, and it is in memory for as short as it can be.
+func (s *Supervisor) sendParams(ctx context.Context, sl *slot, pair *hubworker.Pair) error {
+	ctx, cancel := context.WithTimeout(ctx, keyTimeout)
+	defer cancel()
+	who := sl.who
+	s.mu.Lock()
+	newKey := sl.newKey
+	s.mu.Unlock()
+	if !newKey { // DataKey would make one; a Forget waits for this loop before it drops the key
+		switch has, err := s.cfg.Keys.Has(ctx, who.Account, who.Person); {
+		case err != nil:
+			return err
+		case !has:
+			return errNoKey
+		}
+	}
+	key, err := s.cfg.Keys.DataKey(ctx, who.Account, who.Person)
 	if err != nil {
 		return err
 	}
+	defer clear(key)
+	acct, _ := pair.Conns()
+	_ = acct.SetWriteDeadline(time.Now().Add(paramsTimeout))
+	err = ipc.WriteParams(acct, &account.WorkerParams{Account: who.Account, Person: who.Person, DataKey: key,
+		Retention: s.cfg.Retention, Debug: s.cfg.Debug})
+	_ = acct.SetWriteDeadline(time.Time{})
+	return err
+}
 
-	actx, cancel := context.WithCancel(ctx)
+// attend serves who's records to w until its links are gone. The end of one is the end of the other: a worker whose
+// account link closed may still save what it holds over the records link, for StopTimeout at most.
+func (s *Supervisor) attend(w *worker, who vault.Person, recs net.Conn) {
+	defer close(w.exited)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	a, err := open(actx, p)
-	if err != nil {
-		clear(p.DataKey)
-		log.Error("the account does not open", zap.String("error_type", fmt.Sprintf("%T", err)))
-		return errors.New("supervisor: the account does not open")
-	}
-	clear(p.DataKey) // the stores keep only keys derived from it
-	err = ipc.Serve(ctx, conn, a, func(method string) {
-		log.Error("a request panicked", zap.String("method", method))
-	})
-	cancel()
-	if c, ok := a.(io.Closer); ok {
-		done := make(chan struct{})
-		go func() {
-			_ = c.Close()
-			close(done)
-		}()
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = s.cfg.Records.Serve(ctx, recs, who.Account, who.Person)
+	}()
+	select {
+	case <-w.client.Done():
 		select {
-		case <-done:
-		case <-time.After(closeTimeout):
-			log.Warn("the account did not close in time")
+		case <-served:
+		case <-time.After(s.cfg.StopTimeout):
+			s.log.Warn("a worker did not stop: cut off", zap.String("worker", tag(who)))
+			cancel()
+			<-served
+		}
+	case <-served:
+		// A worker that is told to stop says goodbye on the account link before it closes either: that may still be on
+		// its way in, and without it the stop would pass for a crash (ipc.Caller.SaidBye).
+		select {
+		case <-w.client.Done():
+		case <-time.After(lastWord):
+			_ = w.client.Close()
 		}
 	}
-	return err
+}
+
+// stop ends w: its account link closes, and it goes by itself or is cut off.
+func (w *worker) stop() {
+	_ = w.client.Close()
+	<-w.exited
 }

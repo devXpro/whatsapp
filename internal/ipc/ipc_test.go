@@ -370,10 +370,10 @@ func TestPreviewAndProbe(t *testing.T) {
 	require.ErrorIs(t, err, account.ErrTooLarge)
 }
 
-// TestHTMLCharactersAreNotEscaped: <, > and & cross as one byte each, not as \u003c: 12 MiB of them fit the 16 MiB
-// frame (escaped they would take 72 MiB and the answer would be refused as too large).
+// TestHTMLCharactersAreNotEscaped: <, > and & cross as one byte each, not as \u003c: 3 MiB of them fit the 4 MiB an
+// answer may have (escaped they would take 18 MiB and the answer would be refused as too large).
 func TestHTMLCharactersAreNotEscaped(t *testing.T) {
-	text := strings.Repeat("<&>", 4<<20)
+	text := strings.Repeat("<&>", 1<<20)
 	c, _ := serve(t, &fakeAccount{messages: func(context.Context, account.MessagesQuery) ([]account.Message, error) {
 		return []account.Message{{ID: "m1", Text: text}}, nil
 	}}, nil)
@@ -449,7 +449,7 @@ func TestUnknownMethodAndBadBody(t *testing.T) {
 		{Kind: kindRequest, ID: 1, Method: "exec"},
 		{Kind: kindRequest, ID: 2, Method: mChat, Body: []byte(`[1,2]`)},
 	} {
-		b, err := encodeEnvelope(f)
+		b, err := encodeEnvelope(f, MaxFrame)
 		require.NoError(t, err)
 		_, err = p.Write(b)
 		require.NoError(t, err)
@@ -465,7 +465,7 @@ func TestUnknownMethodAndBadBody(t *testing.T) {
 func TestParams(t *testing.T) {
 	key := bytes.Repeat([]byte{0xA7}, 32)
 	p := account.WorkerParams{Account: "acc_a", Person: "per_1", DataKey: bytes.Clone(key),
-		DBURLFile: "/run/secrets/db", DBName: "whatsapp", Retention: 180 * 24 * time.Hour}
+		Retention: 180 * 24 * time.Hour}
 	var buf bytes.Buffer
 	require.NoError(t, WriteParams(&buf, &p))
 	assert.Equal(t, make([]byte, 32), p.DataKey, "the parent's copy is zeroed")
@@ -476,8 +476,6 @@ func TestParams(t *testing.T) {
 	assert.Equal(t, key, got.DataKey)
 	assert.Equal(t, "acc_a", got.Account)
 	assert.Equal(t, "per_1", got.Person)
-	assert.Equal(t, "/run/secrets/db", got.DBURLFile)
-	assert.Equal(t, "whatsapp", got.DBName)
 	assert.Equal(t, 180*24*time.Hour, got.Retention)
 
 	// A field whose text looks like the key's slot does not confuse the encoder.

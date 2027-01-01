@@ -1,11 +1,11 @@
 // Command whatsapp is the Family Hub module "whatsapp": each person of a family links their own WhatsApp as a
 // companion device and reads and sends through their assistant. It has two subcommands: "serve" (the default) is the
-// module the hub talks to, and "worker" is the process that holds one person's WhatsApp account; the module starts
-// one worker per person from the same binary.
+// module the hub talks to, and "worker" is the process that holds one person's WhatsApp account, in a container of its
+// own that the hub starts from the same image when the module asks for it.
 //
 // serve reads the environment the hub's deployer gives every module (family-hub docs/CONTRACT.md): the identity
-// keys, the KEK and the database URL file. A worker reads nothing from its environment: its person, data key and
-// database URL file arrive as the first frame on its socket (fd 3).
+// keys, the KEK and the database URL file. A worker has none of these: its environment says where the module is and
+// what to show there (internal/hubworker), and its person and data key arrive over the link it opens.
 package main
 
 import (
@@ -13,10 +13,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -27,19 +29,21 @@ import (
 	"go.uber.org/zap/zapcore"
 
 	"github.com/devXpro/family-hub/pkg/contract"
+	"github.com/devXpro/family-hub/pkg/contract/requests"
 
+	"github.com/devXpro/whatsapp/internal/account"
 	"github.com/devXpro/whatsapp/internal/core"
+	"github.com/devXpro/whatsapp/internal/hubworker"
 	"github.com/devXpro/whatsapp/internal/logx"
-	"github.com/devXpro/whatsapp/internal/msgstore"
+	"github.com/devXpro/whatsapp/internal/records"
 	"github.com/devXpro/whatsapp/internal/server"
 	"github.com/devXpro/whatsapp/internal/supervisor"
 	"github.com/devXpro/whatsapp/internal/vault"
-	"github.com/devXpro/whatsapp/internal/wastore"
 	"github.com/devXpro/whatsapp/internal/worker"
 )
 
 // version is set at build time (-ldflags "-X main.version=…").
-var version = "1.1.0"
+var version = "1.2.0"
 
 const (
 	// defaultListen is http.port in hub-module.yaml.
@@ -48,8 +52,13 @@ const (
 	defaultDatabase = "whatsapp"
 	// retention is how long messages are kept (the setup's first step says 180 days).
 	retention = 180 * 24 * time.Hour
-	// shutdownTimeout bounds the HTTP drain and, separately, the stop of the workers.
-	shutdownTimeout = 20 * time.Second
+	// workersTimeout bounds the stop of the workers and drainTimeout the HTTP drain after it: together less than the
+	// 30 s the deployer gives the module.
+	workersTimeout = 20 * time.Second
+	drainTimeout   = 5 * time.Second
+	// memoryLimit is the main process's soft memory limit, below the 384 MiB of its container (hub-module.yaml,
+	// limits.memory): near it garbage is collected sooner, so that a burst does not get the process killed.
+	memoryLimit = 320 << 20
 )
 
 // newOpener makes the worker's Account opener. Only a binary built with the e2e tag replaces it (e2e_opener.go);
@@ -78,15 +87,17 @@ func run(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "whatsapp %s: unknown command %q (serve or worker)\n", version, cmd)
 		return 2
 	}
-	log := logx.New(stdout, zapcore.InfoLevel)
-	defer func() { _ = log.Sync() }()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
+	var log *zap.Logger
 	var err error
 	if cmd == "serve" {
-		err = serve(ctx, log)
+		log = logx.New(stdout, zapcore.InfoLevel)
+		err = serve(ctx, log, stdout)
 	} else {
-		err = supervisor.RunWorker(ctx, supervisor.WorkerFD, newOpener(log), log)
+		lines := records.NewLog(stdout)
+		log = logx.New(lines, zapcore.InfoLevel)
+		err = runWorker(ctx, log, lines.Attach)
 	}
 	if err != nil {
 		// Every error that ends up here is a fixed sentence of ours or the database driver's, without a person's
@@ -97,26 +108,35 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// runWorker is one person's worker. attach gets the link its log lines go to the main process over.
+func runWorker(ctx context.Context, log *zap.Logger, attach func(account.Records)) error {
+	env, err := hubworker.ReadEnv()
+	if err != nil {
+		return err
+	}
+	debug.SetMemoryLimit(hubworker.MemoryLimit)
+	return hubworker.Run(ctx, env, newOpener(log), attach, log)
+}
+
 // serve is the module's main process: the hub's HTTP doors and MCP over the core, the people's workers under the
-// supervisor.
-func serve(ctx context.Context, log *zap.Logger) error {
+// supervisor. The workers' log lines go to workerLog.
+func serve(ctx context.Context, log *zap.Logger, workerLog io.Writer) error {
+	debug.SetMemoryLimit(memoryLimit)
 	kek, err := vault.LoadKEK(os.Getenv(contract.EnvKEKFile))
 	if err != nil {
 		return err
 	}
-	dbURLFile := os.Getenv(contract.EnvDBURLFile)
-	dbURL, err := readSecretFile(dbURLFile)
+	dbURL, err := readSecretFile(os.Getenv(contract.EnvDBURLFile))
 	if err != nil {
 		return errors.New("the database URL file cannot be read")
 	}
-	dbName := databaseName(dbURL)
 	mc, err := mongo.Connect(options.Client().ApplyURI(dbURL).SetServerSelectionTimeout(10 * time.Second).
 		SetTimeout(30 * time.Second))
 	if err != nil {
 		return errors.New("the database URL is not usable")
 	}
 	defer func() { _ = mc.Disconnect(context.Background()) }()
-	db := mc.Database(dbName)
+	db := mc.Database(databaseName(dbURL))
 
 	openCtx, cancelOpen := context.WithTimeout(ctx, 60*time.Second)
 	defer cancelOpen()
@@ -133,18 +153,16 @@ func serve(ctx context.Context, log *zap.Logger) error {
 		return err
 	}
 
-	sup, err := supervisor.New(supervisor.Config{Keys: keys, Wipe: wiper(db), Log: log, WorkerLog: os.Stdout,
-		DBURLFile: dbURLFile, DBName: dbName, Retention: retention})
+	recs, err := records.New(openCtx, records.Config{DB: db, Log: log, WorkerLog: workerLog, Retention: retention})
 	if err != nil {
 		return err
 	}
-	defer func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer cancel()
-		if err := sup.Close(stopCtx); err != nil {
-			log.Warn("the workers did not all stop in time")
-		}
-	}()
+	hub, links := requests.New(), hubworker.NewLinks()
+	sup, err := supervisor.New(supervisor.Config{Keys: keys, Hub: hub, Links: links, Records: recs, Wipe: recs.Wipe,
+		Log: log, Retention: retention})
+	if err != nil {
+		return err
+	}
 	svc, err := core.New(core.Config{Manager: sup, Store: st, Log: log, Issuer: os.Getenv(contract.EnvIssuer),
 		SendGap: sendGap})
 	if err != nil {
@@ -153,13 +171,18 @@ func serve(ctx context.Context, log *zap.Logger) error {
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 	go svc.Run(runCtx)
-	go sup.Run(runCtx) // lets go of people whose pairing ended without a link, so their worker slot frees
+	go sup.Run(runCtx) // lets go of people whose pairing ended without a link, and of workers nobody knows
 	if err := sup.StartAll(openCtx); err != nil {
 		return err
 	}
 
 	addr := listenAddr()
-	srv := httpServer(addr, server.New(server.Config{Service: svc, Verifier: v, Log: log, Version: version}), log)
+	srv := httpServer(addr, server.New(server.Config{Service: svc, Verifier: v, Log: log, Version: version,
+		Requests: hub, Links: links, Release: sup.Release}), log)
+	// The hub holds a request open to hear what the module asks; nothing but this ends it before its time.
+	serveCtx, endRequests := context.WithCancel(context.Background())
+	defer endRequests()
+	srv.BaseContext = func(net.Listener) context.Context { return serveCtx }
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
 	log.Info("whatsapp listening", zap.String("addr", addr), zap.String("version", version))
@@ -169,28 +192,29 @@ func serve(ctx context.Context, log *zap.Logger) error {
 	case <-ctx.Done():
 	}
 	log.Info("whatsapp stopping")
-	shutdown, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
-	defer cancelShutdown()
-	return srv.Shutdown(shutdown)
+	// The workers first: the hub hears that they can be deleted only while it can still ask.
+	stopCtx, cancelStop := context.WithTimeout(context.Background(), workersTimeout)
+	defer cancelStop()
+	if err := sup.Close(stopCtx); err != nil {
+		log.Warn("the workers did not all stop in time")
+	}
+	endRequests()
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), drainTimeout)
+	defer cancelDrain()
+	return srv.Shutdown(drainCtx)
 }
 
 // httpServer is the main process's HTTP server. ReadTimeout bounds a slow request body; it must outlast the
 // longest handler, because net/http cancels a request's context when the read deadline passes while the handler
 // runs (a send fetches a link for up to 2 minutes, then uploads). There is no WriteTimeout: MCP answers may stream.
+// The workers reach it too: MaxHeaderBytes (the hub's identity has at most 8 KiB, the rest of its header little) and
+// the count of strangers bound what one that was taken over can make this process hold.
 // ErrorLog keeps net/http's own messages out of stderr and their content out of the log.
 func httpServer(addr string, h http.Handler, log *zap.Logger) *http.Server {
-	return &http.Server{Addr: addr, Handler: h, ErrorLog: server.ErrorLog(log),
+	strangers := server.NewStrangers()
+	return &http.Server{Addr: addr, Handler: h, ErrorLog: server.ErrorLog(log), MaxHeaderBytes: 16 << 10,
+		ConnState: strangers.Watch, ConnContext: strangers.Context,
 		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 5 * time.Minute, IdleTimeout: 2 * time.Minute}
-}
-
-// wiper deletes a person's stored WhatsApp records without their key, for the supervisor's Forget.
-func wiper(db *mongo.Database) func(ctx context.Context, acc, sub string) error {
-	return func(ctx context.Context, acc, sub string) error {
-		if err := wastore.WipePerson(ctx, db, acc, sub); err != nil {
-			return err
-		}
-		return msgstore.WipePerson(ctx, db, acc, sub)
-	}
 }
 
 func readSecretFile(path string) (string, error) {

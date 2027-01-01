@@ -1,11 +1,13 @@
-// Package supervisor runs one worker process per person and hands out each person's account.Account (PLAN D2,
-// D3): a panic in whatsmeow's node handlers kills a process, and with a process per person it kills only that
-// person's worker, which the supervisor restarts.
+// Package supervisor runs one worker per person and hands out each person's account.Account (PLAN D2, D3): a panic in
+// whatsmeow's node handlers kills a process, and with one per person it kills only that person's worker, which the
+// supervisor starts again.
 //
-// A worker is this same binary with the worker subcommand (RunWorker). Its socket is one end of a socketpair,
-// inherited as fd 3; its environment is minimal; its argv carries nothing of the person. The person's data key
-// reaches it only as the first frame on the socket (ipc.WriteParams). The worker exits when the socket closes, so a
-// dead main process leaves no worker behind.
+// A worker is a container of this module's image that the Family Hub starts when the supervisor asks for it
+// (internal/hubworker, family-hub docs/CONTRACT.md "Workers"). It dials back and opens two links. The supervisor asked
+// for the worker for one person, so the links are that person's: on the account link goes their data key, as the first
+// frame, and then the questions; on the records link the worker reads and keeps their sealed records. The worker ends
+// when either link does, so a dead main process leaves no worker behind, and the next one deletes what is left at the
+// hub before it asks for workers of its own.
 package supervisor
 
 import (
@@ -13,15 +15,18 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"io"
 	"math/rand/v2"
-	"os"
+	"net"
+	"slices"
 	"sync"
 	"time"
 
 	"go.uber.org/zap"
 
+	"github.com/devXpro/family-hub/pkg/contract"
+
 	"github.com/devXpro/whatsapp/internal/account"
+	"github.com/devXpro/whatsapp/internal/hubworker"
 	"github.com/devXpro/whatsapp/internal/vault"
 )
 
@@ -37,11 +42,30 @@ type Keys interface {
 	Delete(ctx context.Context, account, person string) error
 }
 
+// Records answers a worker's records link; *records.Server in production.
+type Records interface {
+	// Serve answers the requests that come in on conn for the person acc/sub until conn closes or ctx ends. It owns
+	// conn, and once it has returned nothing of that worker reads or writes a record.
+	Serve(ctx context.Context, conn net.Conn, acc, sub string) error
+}
+
 // Restart policy.
 const (
 	minBackoff = time.Second
-	maxBackoff = 5 * time.Minute
-	// stableRun is how long a worker must run for its next crash to count as the first again (for the backoff).
+	// maxCrashBackoff is the longest wait after a crash, maxStartBackoff after a start the hub could not do now.
+	maxCrashBackoff = 5 * time.Minute
+	maxStartBackoff = time.Minute
+	// refusedRetry is the wait after the hub refused a worker (full, no access): that ends when somebody changes it.
+	refusedRetry = 5 * time.Minute
+	// adminPause is the wait after the hub's admin stopped a worker.
+	adminPause = time.Minute
+	// lateWrites is when the database has finished, or given up, whatever a worker asked for before its links were cut:
+	// one call takes at most 30 s (internal/records).
+	lateWrites = 35 * time.Second
+	// minRetry is the least time between two tries when somebody asks for a person who waits.
+	minRetry = 5 * time.Second
+	// stableRun is how long a worker must run for its next crash, or its next start that fails, to count as the first
+	// again (for the backoff).
 	stableRun = 10 * time.Minute
 	// maxCrashes in crashWindow puts a person in the crash loop: no restarts until a Get after crashWindow.
 	maxCrashes  = 5
@@ -51,40 +75,30 @@ const (
 // DetailCrashLoop is the Status.Detail of a person whose worker keeps crashing.
 const DetailCrashLoop = "crash_loop"
 
-// ErrTooManyWorkers is returned by Get when a new person would exceed Config.MaxWorkers.
-var ErrTooManyWorkers = errors.New("supervisor: the worker limit is reached")
-
 // ErrClosed is returned after Close.
 var ErrClosed = errors.New("supervisor: closed")
 
 // Config configures a Supervisor.
 type Config struct {
 	Keys Keys
+	// Hub is the requests channel to the hub, which starts and deletes the workers; *requests.Client in production.
+	Hub hubworker.Asker
+	// Links is where the workers' links come in.
+	Links *hubworker.Links
+	// Records answers the workers' records links.
+	Records Records
 	// Wipe deletes every stored record of a person without their key (wastore and msgstore by acc/sub). Forget runs
 	// it after the worker stopped, so a person whose worker is down or crash-looping leaves nothing behind either.
 	// Nil: nothing is wiped by the main process.
 	Wipe func(ctx context.Context, account, person string) error
 	// Log gets the supervisor's own lines (never personal data; a person shows as a short hash). Nil: none.
 	Log *zap.Logger
-	// WorkerLog gets the workers' log lines verbatim, only those that are JSON objects of at most 8 KiB.
-	// Nil: os.Stdout.
-	WorkerLog io.Writer
-	// Executable is the worker binary; empty: this binary (os.Executable).
-	Executable string
-	// Args are the worker's arguments; nil: {"worker"}.
-	Args []string
-	// Env is added to the worker's environment, which is otherwise only TZ (when set). Never put a secret here.
-	Env []string
 
 	// The params every worker gets (account.WorkerParams).
-	DBURLFile string
-	DBName    string
 	Retention time.Duration
 	Debug     bool
 
-	// MaxWorkers caps the people with a worker; 0: DefaultMaxWorkers.
-	MaxWorkers int
-	// StopTimeout is how long a stopped worker gets after SIGTERM before it is killed; 0: 10 s.
+	// StopTimeout is how long a worker gets to end once its account link is closed, before it is cut off; 0: 10 s.
 	StopTimeout time.Duration
 	// LogoutTimeout bounds the worker's Logout in Forget; 0: 15 s.
 	LogoutTimeout time.Duration
@@ -97,51 +111,53 @@ type Config struct {
 
 	// Tests only.
 	clock  clock
-	launch launcher
 	jitter func() float64 // in [0, 1); 0.5 is no jitter
 }
 
-// Supervisor implements account.Manager over worker processes.
+// Supervisor implements account.Manager over the hub's workers.
 type Supervisor struct {
-	cfg Config
-	log *zap.Logger
+	cfg   Config
+	log   *zap.Logger
+	fleet *fleet
 
-	mu     sync.Mutex
-	slots  map[vault.Person]*slot
-	closed bool
-	loops  sync.WaitGroup
+	mu      sync.Mutex
+	slots   map[vault.Person]*slot
+	closed  bool
+	closing chan struct{} // closed with closed
+	loops   sync.WaitGroup
 }
 
 var _ account.Manager = (*Supervisor)(nil)
 
-// Peek answers the person's Account only when they have a key: the running slot's, or a worker started for them.
-// A person who never connected gets false, and no key or worker is made for them (core.Peeker).
+// Peek answers the person's Account only when they have a key: the one of the worker that is up, or of one that starts
+// for them (Get). A person who never connected gets false, and no key or worker is made for them (core.Peeker).
 func (s *Supervisor) Peek(ctx context.Context, acc, sub string) (account.Account, bool, error) {
 	if acc == "" || sub == "" {
 		return nil, false, nil
 	}
 	s.mu.Lock()
 	sl, closed := s.slots[vault.Person{Account: acc, Person: sub}], s.closed
-	if sl != nil && !sl.forgetting && !closed && !sl.revivable() {
-		s.mu.Unlock()
-		return personAccount{sl: sl}, true, nil
-	}
+	up := sl != nil && !sl.forgetting && sl.up()
 	s.mu.Unlock()
 	if closed {
 		return nil, false, ErrClosed
+	}
+	if up {
+		return personAccount{sl: sl}, true, nil
 	}
 	has, err := s.cfg.Keys.Has(ctx, acc, sub)
 	if err != nil || !has {
 		return nil, false, err
 	}
-	a, err := s.Get(ctx, acc, sub)
+	a, err := s.get(vault.Person{Account: acc, Person: sub}, false)
 	if err != nil {
 		return nil, false, err
 	}
 	return a, true, nil
 }
 
-// People answers the persons of account acc with a key, running or not (core.Lister).
+// People answers the persons of account acc with a key, running or not, and those whose worker is on its way: they
+// get their key only when it has come (core.Lister).
 func (s *Supervisor) People(ctx context.Context, acc string) ([]string, error) {
 	all, err := s.cfg.Keys.People(ctx)
 	if err != nil {
@@ -153,25 +169,23 @@ func (s *Supervisor) People(ctx context.Context, acc string) ([]string, error) {
 			out = append(out, p.Person)
 		}
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for who := range s.slots {
+		if who.Account == acc && !slices.Contains(out, who.Person) {
+			out = append(out, who.Person)
+		}
+	}
 	return out, nil
 }
 
 // New returns a supervisor; it starts nothing yet (StartAll, Get).
 func New(cfg Config) (*Supervisor, error) {
-	if cfg.Keys == nil {
-		return nil, errors.New("supervisor: no key store")
+	if cfg.Keys == nil || cfg.Hub == nil || cfg.Links == nil || cfg.Records == nil {
+		return nil, errors.New("supervisor: a key store, the hub, the links and the records are required")
 	}
 	if cfg.Log == nil {
 		cfg.Log = zap.NewNop()
-	}
-	if cfg.WorkerLog == nil {
-		cfg.WorkerLog = os.Stdout
-	}
-	if cfg.Args == nil {
-		cfg.Args = []string{"worker"}
-	}
-	if cfg.MaxWorkers <= 0 {
-		cfg.MaxWorkers = DefaultMaxWorkers
 	}
 	if cfg.StopTimeout <= 0 {
 		cfg.StopTimeout = 10 * time.Second
@@ -191,85 +205,106 @@ func New(cfg Config) (*Supervisor, error) {
 	if cfg.jitter == nil {
 		cfg.jitter = rand.Float64
 	}
-	s := &Supervisor{cfg: cfg, log: cfg.Log, slots: map[vault.Person]*slot{}}
-	if s.cfg.launch == nil {
-		if s.cfg.Executable == "" {
-			exe, err := os.Executable()
-			if err != nil {
-				return nil, errors.New("supervisor: this binary's path is unknown")
-			}
-			s.cfg.Executable = exe
-		}
-		s.cfg.launch = s.launchProcess
-	}
-	return s, nil
+	return &Supervisor{cfg: cfg, log: cfg.Log, fleet: newFleet(cfg.Hub, cfg.Log), slots: map[vault.Person]*slot{},
+		closing: make(chan struct{})}, nil
 }
 
-// StartAll starts the worker of every person with a key (the configured people, PLAN D3). A person over the
-// worker limit is logged and skipped.
+// StartAll starts the worker of every person with a key (the configured people, PLAN D3). It waits for none of them.
 func (s *Supervisor) StartAll(ctx context.Context) error {
 	people, err := s.cfg.Keys.People(ctx)
 	if err != nil {
 		return err
 	}
 	for _, p := range people {
-		if _, err := s.Get(ctx, p.Account, p.Person); err != nil {
-			s.log.Warn("a worker was not started", zap.String("worker", tag(p)), zap.Error(err))
+		if _, err := s.get(p, false); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// Get implements account.Manager. It starts the person's worker when there is none and answers at once; the
-// Account's calls wait for a starting worker (bounded by their contexts) and answer account.ErrUnavailable while
-// it is down between restarts.
+// Get implements account.Manager. It starts the person's worker when there is none, or at once when it waits for the
+// hub, and answers without waiting; the Account's calls wait for a starting worker (bounded by their contexts) and
+// answer account.ErrFull or account.ErrUnavailable while there is none.
 func (s *Supervisor) Get(_ context.Context, acc, sub string) (account.Account, error) {
-	if acc == "" || sub == "" {
+	return s.get(vault.Person{Account: acc, Person: sub}, true)
+}
+
+// get is Get. Only with newKey may the worker of who get a data key made: everybody else who starts one (Peek, a
+// start of the module) saw a key, and when that is gone meanwhile, the person was deleted and stays so.
+func (s *Supervisor) get(who vault.Person, newKey bool) (account.Account, error) {
+	if who.Account == "" || who.Person == "" {
 		return nil, errors.New("supervisor: a person needs an account and a person id")
 	}
-	who := vault.Person{Account: acc, Person: sub}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return nil, ErrClosed
 	}
 	sl := s.slots[who]
-	if sl == nil {
-		if len(s.slots) >= s.cfg.MaxWorkers {
-			return nil, ErrTooManyWorkers
-		}
+	switch {
+	case sl == nil:
 		sl = newSlot(s, who)
 		s.slots[who] = sl
 		s.startLoop(sl)
-	} else if sl.revivable() {
+	case sl.revivable():
 		s.log.Info("a worker restarts after its crash loop", zap.String("worker", sl.tag))
 		s.startLoop(sl)
+	case !sl.forgetting:
+		sl.nudge()
 	}
+	sl.newKey = sl.newKey || newKey
 	sl.used = s.cfg.clock.Now()
 	return personAccount{sl: sl}, nil
 }
 
 // startLoop runs sl's loop; s.mu is held.
 func (s *Supervisor) startLoop(sl *slot) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
 	sl.mu.Lock()
-	sl.state = stateStarting
-	sl.since = s.cfg.clock.Now()
 	sl.crashes = nil
-	sl.stop = make(chan struct{})
-	sl.loopDone = make(chan struct{})
-	sl.notify()
-	stop, done := sl.stop, sl.loopDone
+	sl.cancel, sl.loopDone = cancel, done
+	sl.set(stateStarting)
 	sl.mu.Unlock()
-	s.loops.Add(1)
-	go func() {
-		defer s.loops.Done()
+	s.loops.Go(func() {
 		defer close(done)
-		sl.loop(stop)
-	}()
+		defer cancel()
+		sl.loop(ctx)
+	})
+}
+
+// letGo drops the slot of a person without a data key, who has nothing here to keep a worker for; false when they have
+// one (or that cannot be told).
+func (s *Supervisor) letGo(ctx context.Context, sl *slot) bool {
+	ctx, cancel := context.WithTimeout(ctx, keyTimeout)
+	defer cancel()
+	has, err := s.cfg.Keys.Has(ctx, sl.who.Account, sl.who.Person)
+	if err != nil || has {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.slots[sl.who] == sl && !sl.forgetting {
+		delete(s.slots, sl.who)
+	}
+	return true
+}
+
+// Release takes the hub's word that it wants worker id gone, for reason (contract.Release...), and answers at once:
+// the worker's own loop stops it, deletes it and decides what follows. An id that is not one of ours changes nothing.
+func (s *Supervisor) Release(id, reason string) {
+	switch reason {
+	case contract.ReleaseAdmin, contract.ReleaseAccess, contract.ReleaseRoute:
+	default: // also one this module does not know yet
+		reason = contract.ReleaseModule
+	}
+	s.fleet.release(id, reason)
 }
 
 // Forget implements account.Manager: the worker logs out (bounded by Config.LogoutTimeout) and stops, the main
-// process wipes the person's records (Config.Wipe), and the person's key is dropped. A person whose worker is down
+// process wipes the person's records (Config.Wipe, and once more after lateWrites), and the person's key is dropped. A
+// person whose worker is down
 // is not logged out of WhatsApp, but their records go all the same. When the wipe fails the key stays, so the
 // hub's retry of the delete finds the person again. It runs on its own bound (Config.ForgetTimeout), not ctx's
 // end: a sign-out whose request went away still happens.
@@ -281,23 +316,39 @@ func (s *Supervisor) Forget(ctx context.Context, acc, sub string) error {
 		return ErrClosed
 	}
 	sl := s.slots[who]
-	if sl != nil {
-		if sl.forgetting {
-			s.mu.Unlock()
-			return account.ErrUnavailable
-		}
-		sl.forgetting = true
+	if sl == nil { // none runs
+		sl = s.holdPlace(who)
 	}
+	if sl.forgetting {
+		s.mu.Unlock()
+		return account.ErrUnavailable
+	}
+	sl.forgetting = true
 	s.mu.Unlock()
 	return s.forget(ctx, who, sl)
 }
 
-// forget is Forget of who once their slot sl (nil: none runs) is claimed (sl.forgetting is set).
+// holdPlace gives who, who has no slot, one that runs nothing, so that nobody starts a worker for them meanwhile.
+// s.mu is held.
+func (s *Supervisor) holdPlace(who vault.Person) *slot {
+	sl := newSlot(s, who)
+	sl.state = stateStopped
+	s.slots[who] = sl
+	return sl
+}
+
+// forget is Forget of who once their slot sl is claimed (sl.forgetting is set).
 func (s *Supervisor) forget(ctx context.Context, who vault.Person, sl *slot) error {
 	ctx, cancelAll := context.WithTimeout(context.WithoutCancel(ctx), s.cfg.ForgetTimeout)
 	defer cancelAll()
 	acc, sub := who.Account, who.Person
-	if sl != nil {
+	// The slot stays until the key is gone, so a Get meanwhile starts no worker with the old key.
+	defer func() {
+		s.mu.Lock()
+		delete(s.slots, who)
+		s.mu.Unlock()
+	}()
+	if sl.started() {
 		lctx, cancel := context.WithTimeout(ctx, s.cfg.LogoutTimeout)
 		c, err := sl.client(lctx)
 		if err == nil {
@@ -308,34 +359,93 @@ func (s *Supervisor) forget(ctx context.Context, who vault.Person, sl *slot) err
 			s.log.Warn("a worker did not log out", zap.String("worker", sl.tag), zap.String("error_code", codeOf(err)))
 		}
 		sl.halt()
-		// The halted slot stays until the key is gone, so a Get meanwhile starts no worker with the old key.
-		defer func() {
-			s.mu.Lock()
-			delete(s.slots, who)
-			s.mu.Unlock()
-		}()
 	}
 	if s.cfg.Wipe != nil {
 		if err := s.cfg.Wipe(ctx, acc, sub); err != nil {
 			return err
 		}
 	}
-	return s.cfg.Keys.Delete(ctx, acc, sub)
+	if err := s.cfg.Keys.Delete(ctx, acc, sub); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cfg.Wipe != nil && !s.closed {
+		s.loops.Go(func() { s.wipeAgain(who) })
+	}
+	return nil
 }
 
-// reapEvery is how often Run reaps.
-const reapEvery = time.Minute
-
-// Run reaps (Reap) every minute until ctx ends.
-func (s *Supervisor) Run(ctx context.Context) {
-	t := time.NewTicker(reapEvery)
-	defer t.Stop()
+// wipeAgain wipes what the database still wrote for who after their Forget: a write that it took before the worker was
+// cut off may end after the wipe has passed. A person who is back (they have a key again) is left alone.
+func (s *Supervisor) wipeAgain(who vault.Person) {
 	for {
+		select {
+		case <-s.cfg.clock.After(lateWrites):
+		case <-s.closing:
+			return
+		}
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return
+		}
+		if s.slots[who] != nil { // perhaps they link again, perhaps nothing comes of it: look later
+			s.mu.Unlock()
+			if has, err := s.cfg.Keys.Has(context.Background(), who.Account, who.Person); err == nil && has {
+				return
+			}
+			continue
+		}
+		s.holdPlace(who).forgetting = true
+		s.mu.Unlock()
+		s.wipeKeyless(who)
+		return
+	}
+}
+
+// wipeKeyless wipes who's records unless they have a key, and gives back the place that was held for it.
+func (s *Supervisor) wipeKeyless(who vault.Person) {
+	defer func() {
+		s.mu.Lock()
+		delete(s.slots, who)
+		s.mu.Unlock()
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.ForgetTimeout)
+	defer cancel()
+	stop := context.AfterFunc(s.fleet.ctx, cancel) // not longer than Close
+	defer stop()
+	has, err := s.cfg.Keys.Has(ctx, who.Account, who.Person)
+	if err == nil && !has {
+		err = s.cfg.Wipe(ctx, who.Account, who.Person)
+	}
+	if err != nil {
+		s.log.Warn("a person's records were not wiped a second time", zap.String("worker", tag(who)))
+	}
+}
+
+const (
+	reapEvery  = time.Minute
+	sweepEvery = 10 * time.Minute
+)
+
+// Run reaps (Reap) every minute and deletes the workers at the hub that this process does not know, at once and every
+// ten minutes, until ctx ends.
+func (s *Supervisor) Run(ctx context.Context) {
+	reap, sweep := time.NewTicker(reapEvery), time.NewTicker(sweepEvery)
+	defer reap.Stop()
+	defer sweep.Stop()
+	for {
+		if err := s.fleet.settle(ctx); err != nil && ctx.Err() == nil {
+			s.log.Warn("the workers at the hub were not looked through", zap.Error(err))
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-reap.C:
 			s.Reap(ctx)
+		case <-sweep.C:
+			s.fleet.owe()
 		}
 	}
 }
@@ -383,10 +493,7 @@ func (s *Supervisor) Reap(ctx context.Context) {
 
 // unlinked tells whether sl's worker is up and not paired.
 func (s *Supervisor) unlinked(ctx context.Context, sl *slot) bool {
-	sl.mu.Lock()
-	up := sl.state == stateUp && sl.proc != nil
-	sl.mu.Unlock()
-	if !up {
+	if !sl.up() {
 		return false
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -399,24 +506,30 @@ func (s *Supervisor) unlinked(ctx context.Context, sl *slot) bool {
 	return err == nil && st.State == account.StateNotPaired
 }
 
-// Close implements account.Manager: every worker gets SIGTERM and, after Config.StopTimeout, SIGKILL.
+// Close implements account.Manager: every worker ends, or is cut off after Config.StopTimeout, and is deleted at the
+// hub. The hub must still be able to poll for the deletes meanwhile.
 func (s *Supervisor) Close(ctx context.Context) error {
 	s.mu.Lock()
-	s.closed = true
+	if !s.closed {
+		s.closed = true
+		close(s.closing)
+	}
 	slots := make([]*slot, 0, len(s.slots))
 	for _, sl := range s.slots {
 		slots = append(slots, sl)
 	}
 	s.mu.Unlock()
-	var wg sync.WaitGroup
-	for _, sl := range slots {
-		wg.Go(sl.halt)
-	}
+	defer s.fleet.cancel() // what still waits for the hub then gives up
 	done := make(chan struct{})
 	go func() {
+		defer close(done)
+		var wg sync.WaitGroup
+		for _, sl := range slots {
+			wg.Go(sl.halt)
+		}
 		wg.Wait()
 		s.loops.Wait()
-		close(done)
+		s.fleet.bg.Wait()
 	}()
 	select {
 	case <-done:
@@ -426,14 +539,14 @@ func (s *Supervisor) Close(ctx context.Context) error {
 	}
 }
 
-// backoff is the delay before restart number n (1, 2, ...): 1 s doubling up to 5 min, ±20 % jitter.
-func (s *Supervisor) backoff(n int) time.Duration {
-	d := maxBackoff
+// backoff is the delay before try number n (1, 2, ...): 1 s doubling up to most, ±20 % jitter.
+func (s *Supervisor) backoff(n int, most time.Duration) time.Duration {
+	d := most
 	if n <= 20 {
-		d = min(minBackoff<<max(n-1, 0), maxBackoff)
+		d = min(minBackoff<<max(n-1, 0), most)
 	}
 	d = time.Duration(float64(d) * (0.8 + 0.4*s.cfg.jitter()))
-	return min(d, maxBackoff)
+	return min(d, most)
 }
 
 // tag names a person in logs without their ids.

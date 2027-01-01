@@ -7,7 +7,7 @@ name: WhatsApp
 description: >-
   Your own WhatsApp in your assistant: read your chats, search them, open photos and files, and send what you said
   yes to. Each person sees only their own.
-version: "1.1.0"
+version: "1.2.0"
 http:
   port: 8080
   health: /healthz
@@ -59,14 +59,20 @@ setup_steps:
       ru: >-
         WhatsApp может ограничить аккаунты неофициальных приложений. Сообщения хранятся здесь 180 дней,
         зашифрованными, и видны только вам.
+      uk: >-
+        WhatsApp може обмежити облікові записи неофіційних застосунків. Повідомлення зберігаються тут 180 днів
+        зашифрованими, і бачите їх лише ви.
   - id: code
     note:
       en: >-
         On your phone open WhatsApp → Linked devices → Link a device → Link with phone number instead, and type this
         code. It works for about 3 minutes.
       ru: >-
-        На телефоне откройте WhatsApp → Связанные устройства → Привязка устройства → Связать по номеру телефона и
+        На телефоне откройте WhatsApp → Связанные устройства → Связать устройство → Связать по номеру телефона и
         введите этот код. Он действует около 3 минут.
+      uk: >-
+        На телефоні відкрийте WhatsApp → Підключені пристрої → Підключити пристрій → Підключити за допомогою номера
+        телефону і введіть цей код. Він діє близько 3 хвилин.
 setup:
   - key: phone
     type: text
@@ -76,62 +82,100 @@ setup:
     label:
       en: Phone number, with + and the country code
       ru: Номер телефона, с + и кодом страны
+      uk: Номер телефону, з + і кодом країни
     help:
       en: For example +48 123 456 789
       ru: Например, +48 123 456 789
+      uk: Наприклад, +48 123 456 789
   - key: code
     type: code
     step: code
     label:
       en: Your code
       ru: Ваш код
+      uk: Ваш код
 setup_errors:
   invalid_phone:
     en: Type the number with + and the country code, e.g. +48 123 456 789.
     ru: Введите номер с + и кодом страны, например +48 123 456 789.
+    uk: Введіть номер з + і кодом країни, наприклад +48 123 456 789.
   code_expired:
     en: The code expired before it was typed. Send the number again for a new one.
     ru: Код истёк, пока его не ввели. Отправьте номер ещё раз, чтобы получить новый.
+    uk: Код застарів, поки його не ввели. Надішліть номер ще раз, щоб отримати новий.
   too_many_codes:
     en: Too many codes were asked for in the last hour. Try again later.
     ru: За последний час запрошено слишком много кодов. Попробуйте позже.
+    uk: За останню годину було забагато запитів коду. Спробуйте пізніше.
   rate_limited:
     en: WhatsApp asks to wait before another code. Try again later.
     ru: WhatsApp просит подождать перед новым кодом. Попробуйте позже.
+    uk: WhatsApp просить зачекати перед новим кодом. Спробуйте пізніше.
   banned:
     en: WhatsApp has restricted this account for now. Try again later.
     ru: WhatsApp пока ограничил этот аккаунт. Попробуйте позже.
+    uk: WhatsApp поки що обмежив цей обліковий запис. Спробуйте пізніше.
   outdated:
     en: WhatsApp refuses this version of the module; the hub's admin has to update it.
     ru: WhatsApp не принимает эту версию модуля; админ хаба должен её обновить.
+    uk: WhatsApp не приймає цю версію модуля; адмін хаба має її оновити.
   logged_out:
     en: Your phone unlinked this device, or it was offline for 14 days. Sign out, then link it again.
     ru: Телефон отвязал это устройство, или оно было офлайн 14 дней. Выйдите и подключите снова.
+    uk: Телефон відключив цей пристрій, або він був офлайн 14 днів. Вийдіть і підключіть знову.
+  full:
+    en: >-
+      The hub already runs as many WhatsApp accounts as it may. Ask its admin to raise "Sessions at once" for
+      WhatsApp, then try again.
+    ru: >-
+      На хабе уже работает столько аккаунтов WhatsApp, сколько разрешено. Попросите админа хаба увеличить «Сессий
+      одновременно» для WhatsApp и попробуйте ещё раз.
+    uk: >-
+      На хабі вже працює стільки облікових записів WhatsApp, скільки дозволено. Попросіть адміна хаба збільшити
+      «Сесій одночасно» для WhatsApp і спробуйте ще раз.
   unavailable:
     en: WhatsApp is not reachable on the hub right now. Try again in a minute.
     ru: WhatsApp на хабе сейчас недоступен. Попробуйте через минуту.
+    uk: WhatsApp на хабі зараз недоступний. Спробуйте за хвилину.
   failed:
     en: Something went wrong. Try again.
     ru: Что-то пошло не так. Попробуйте ещё раз.
+    uk: Щось пішло не так. Спробуйте ще раз.
 # The module serves DELETE /hub/v1/person/{person}: it unlinks the person's device and forgets them.
 person_delete: true
 # The module answers GET /hub/v1/usage: the bytes it keeps per family, for the superadmin's resources page.
 usage: true
 storage:
   database: mongo
-# Documents intent only: the module talks to WhatsApp's servers and media hosts straight (through the family's
-# tunnel when the admin connects one).
+# The hub polls the module for what it asks: the workers below.
+requests: true
+# Each linked person's WhatsApp runs in a container of its own, which the hub starts from this image while the person is
+# linked. It gets no secrets and no database; it reaches the module's main process and the internet. The hub's admin
+# sets how many run at once (2 until then).
+workers:
+  person:
+    command: ["/whatsapp", "worker"]
+    max: 16
+    # About 30-60 MB once connected. A burst (a history blob, an image, a file to send) is bounded below the worker's
+    # own soft limit of 288 MiB.
+    limits:
+      memory: 384m
+      cpus: 1
+      pids: 256
+    shm: 64m
+    tmpfs: 64m
+# Documents intent only. The workers talk to WhatsApp's servers and media hosts, through the family's own tunnel when
+# the family put this module there. A link or file a person attaches to a message may be anywhere.
 egress:
   - "*.whatsapp.net"
   - "*.whatsapp.com"
   - "*.fbcdn.net"
-# One module process serves everyone (sized for 256 MiB), and each person has a worker process of their own (about
-# 30-60 MB each, bursts bounded below a 160 MiB soft limit): room for 8 workers (supervisor.DefaultMaxWorkers).
+# The main process: the hub's calls, MCP, drafts and the database, for everyone.
 limits:
-  memory: 1536m
+  memory: 384m
   cpus: 1
-  pids: 512
-# The default when the admin routes the module through a WireGuard tunnel (a home line keeps the account's address
-# stable): while it is down the module's traffic fails, it never leaves by the server's own line.
+  pids: 256
+# The default for a worker that goes through a WireGuard tunnel (a home line keeps the account's address stable): while
+# the tunnel is down its traffic fails, it never leaves by the server's own line.
 tunnel:
   kill_switch: true

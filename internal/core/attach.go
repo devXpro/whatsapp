@@ -274,14 +274,14 @@ func (a *attachment) remote() bool {
 
 // resolve looks at a link's or a media_ref's item for the draft (see probe and resolveMedia); nothing for the
 // others.
-func (s *Service) resolve(ctx context.Context, a account.Account, att *attachment) error {
+func (s *Service) resolve(ctx context.Context, c Caller, a account.Account, att *attachment) error {
 	switch {
 	case att == nil:
 		return nil
 	case att.kind == attachPhotoURL, att.kind == attachFileURL:
 		return s.probe(ctx, a, att)
 	case att.kind == attachMediaRef:
-		return s.resolveMedia(ctx, a, att)
+		return s.resolveMedia(ctx, c, a, att)
 	}
 	return nil
 }
@@ -323,8 +323,8 @@ func (s *Service) probe(ctx context.Context, a account.Account, att *attachment)
 // resolveMedia looks at a media_ref's item for the draft: its name, type and size, by downloading it (bounded by
 // MaxDownload; a larger one is described as such), and the message it came with. A ref that names nothing is
 // refused.
-func (s *Service) resolveMedia(ctx context.Context, a account.Account, att *attachment) error {
-	release, err := mediaSlot(ctx)
+func (s *Service) resolveMedia(ctx context.Context, c Caller, a account.Account, att *attachment) error {
+	release, err := s.mediaSlot(ctx, c)
 	if err != nil {
 		return err
 	}

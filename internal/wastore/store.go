@@ -16,7 +16,7 @@ import (
 type Store struct {
 	acc, sub string
 	prefix   string // "<acc>/<sub>/", the start of every record id of the person
-	be       backend
+	be       paged
 	seal     *sealer
 
 	txn chan struct{}    // DoDecryptionTxn's lock: one decryption at a time
@@ -51,7 +51,7 @@ func newStore(be backend, acc, sub string, dataKey []byte) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	st := &Store{acc: acc, sub: sub, prefix: acc + "/" + sub + "/", be: be, seal: s, txn: make(chan struct{}, 1),
+	st := &Store{acc: acc, sub: sub, prefix: acc + "/" + sub + "/", be: paged{be}, seal: s, txn: make(chan struct{}, 1),
 		now: time.Now}
 	st.resetCaches()
 	return st, nil

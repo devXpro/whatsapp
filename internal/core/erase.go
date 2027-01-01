@@ -11,6 +11,7 @@ import (
 func (s *Service) DeletePerson(ctx context.Context, acc, sub string) error {
 	ctx = context.WithoutCancel(ctx)
 	c := Caller{Acc: acc, Sub: sub}
+	s.erasedAt(c)
 	s.drop(c)
 	if err := s.mgr.Forget(ctx, acc, sub); err != nil {
 		return err
@@ -26,6 +27,7 @@ func (s *Service) DeleteAccount(ctx context.Context, acc string) error {
 	if !ok {
 		return errors.New("core: the manager cannot list an account's people")
 	}
+	s.erasedAt(Caller{Acc: acc})
 	people, err := l.People(ctx, acc)
 	if err != nil {
 		return err

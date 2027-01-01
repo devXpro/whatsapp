@@ -20,6 +20,10 @@ const (
 // refusal like account.ErrNotAllowed, with a code of its own). It matches any account.Error of its code.
 var ErrURLChanged error = &account.Error{Code: "url_changed"}
 
+// ErrStorageFull is the main process's refusal to keep more records of a person who has as many as one may
+// (internal/records).
+var ErrStorageFull error = &account.Error{Code: "storage_full"}
+
 // known are the errors whose codes cross the socket; any other code is read as ErrInternal.
 var known = func() map[string]error {
 	m := map[string]error{
@@ -29,7 +33,7 @@ var known = func() map[string]error {
 	for _, e := range []error{
 		account.ErrNotPaired, account.ErrAlreadyPaired, account.ErrLoggedOut, account.ErrBanned,
 		account.ErrOutdated, account.ErrNotFound, account.ErrNotAllowed, account.ErrTooLarge,
-		account.ErrInvalidPhone, account.ErrRateLimited, account.ErrUnavailable, ErrInternal, ErrURLChanged,
+		account.ErrInvalidPhone, account.ErrRateLimited, account.ErrUnavailable, ErrInternal, ErrURLChanged, ErrStorageFull,
 	} {
 		var ae *account.Error
 		errors.As(e, &ae)

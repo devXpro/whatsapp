@@ -1,7 +1,8 @@
 // Package server is the module's HTTP face: health, the hub's /hub/v1 endpoints (status, the person's setup, delete,
-// person delete, usage) and the MCP tools. Every door but health checks
-// the hub's signed identity before anything is routed (family-hub docs/CONTRACT.md); the person is only ever the
-// identity's own sub, so a person reaches only their own WhatsApp.
+// person delete, usage, the module's requests and the release of a worker) and the MCP tools. Every one of those doors
+// checks the hub's signed identity before anything is routed (family-hub docs/CONTRACT.md); the person is only ever the
+// identity's own sub, so a person reaches only their own WhatsApp. The one door for somebody else is the workers' links
+// (internal/hubworker), which checks the token the hub gave that worker.
 package server
 
 import (
@@ -16,14 +17,16 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/devXpro/family-hub/pkg/contract"
+	"github.com/devXpro/family-hub/pkg/contract/requests"
 
 	"github.com/devXpro/whatsapp/internal/core"
+	"github.com/devXpro/whatsapp/internal/hubworker"
 )
 
 const (
 	// maxPerson bounds a person id in the path.
 	maxPerson = 256
-	// maxHubBody bounds the body of a setup PUT.
+	// maxHubBody bounds the body of a setup PUT and of a release.
 	maxHubBody = 8 << 10
 )
 
@@ -33,10 +36,17 @@ type Config struct {
 	Verifier *contract.Verifier
 	Log      *zap.Logger
 	Version  string
+	// Requests is the queue the hub polls for what the module asks it (its workers).
+	Requests *requests.Client
+	// Links is where the workers open their links.
+	Links *hubworker.Links
+	// Release is told that the hub wants a worker gone, by its id; it must not wait.
+	Release func(id, reason string)
 }
 
 type server struct {
 	svc     *core.Service
+	release func(id, reason string)
 	log     *zap.Logger
 	version string
 	usage   *usageCache
@@ -44,7 +54,7 @@ type server struct {
 
 // New returns the module's HTTP handler.
 func New(cfg Config) http.Handler {
-	s := &server{svc: cfg.Service, log: cfg.Log, version: cfg.Version,
+	s := &server{svc: cfg.Service, release: cfg.Release, log: cfg.Log, version: cfg.Version,
 		usage: &usageCache{src: cfg.Service, now: time.Now}}
 	if s.log == nil {
 		s.log = zap.NewNop()
@@ -58,15 +68,23 @@ func New(cfg Config) http.Handler {
 	tools := s.mcpServer()
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return tools },
 		&mcp.StreamableHTTPOptions{Stateless: true})
-	mux.Handle("/mcp", v.Middleware(contract.ScopeMCP)(mcpHandler))
+	hub := func(scope string, h http.Handler) http.Handler { return v.Middleware(scope)(vouched(h)) }
+	mux.Handle("/mcp", hub(contract.ScopeMCP, mcpHandler))
 
-	mux.Handle("GET "+contract.PathStatus, v.Middleware(contract.ScopeStatus)(http.HandlerFunc(s.status)))
-	setup := v.Middleware(contract.ScopeSetup)(http.HandlerFunc(s.setup))
+	mux.Handle("GET "+contract.PathStatus, hub(contract.ScopeStatus, http.HandlerFunc(s.status)))
+	setup := hub(contract.ScopeSetup, http.HandlerFunc(s.setup))
 	mux.Handle("GET "+contract.PathSetup, setup)
 	mux.Handle("PUT "+contract.PathSetup, setup)
-	mux.Handle("DELETE "+contract.PathAccount, v.Middleware(contract.ScopeDelete)(http.HandlerFunc(s.deleteAccount)))
-	mux.Handle("DELETE "+contract.PathPerson, v.Middleware(contract.ScopeDelete)(http.HandlerFunc(s.deletePerson)))
-	mux.Handle("GET "+contract.PathUsage, v.Middleware(contract.ScopeUsage)(http.HandlerFunc(s.serveUsage)))
+	mux.Handle("DELETE "+contract.PathAccount, hub(contract.ScopeDelete, http.HandlerFunc(s.deleteAccount)))
+	mux.Handle("DELETE "+contract.PathPerson, hub(contract.ScopeDelete, http.HandlerFunc(s.deletePerson)))
+	mux.Handle("GET "+contract.PathUsage, hub(contract.ScopeUsage, http.HandlerFunc(s.serveUsage)))
+
+	channel := http.NewServeMux()
+	cfg.Requests.Register(channel, v)
+	mux.Handle(contract.PathRequests, vouchedByAnswer(channel))
+	mux.Handle(contract.PathRequests+"/", vouchedByAnswer(channel))
+	mux.Handle("POST "+contract.PathWorkerRelease, hub(contract.ScopeWorkers, http.HandlerFunc(s.releaseWorker)))
+	mux.Handle("GET "+hubworker.LinkPath, cfg.Links)
 	return recovered(s.log, mux)
 }
 
@@ -169,6 +187,17 @@ func (s *server) deletePerson(w http.ResponseWriter, r *http.Request) {
 	}
 	s.log.Info("person deleted")
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// releaseWorker takes the hub's word that a worker must go: 202 at once, also for one the module does not know.
+func (s *server) releaseWorker(w http.ResponseWriter, r *http.Request) {
+	var body contract.WorkerRelease
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxHubBody)).Decode(&body); err != nil {
+		invalid(w, "The request is not a release.")
+		return
+	}
+	s.release(r.PathValue("id"), body.Reason)
+	w.WriteHeader(http.StatusAccepted)
 }
 
 // kind names an error for a log line without its words (they could hold what a worker saw).

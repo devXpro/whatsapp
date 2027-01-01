@@ -13,8 +13,6 @@ import (
 	"errors"
 	"math/rand/v2"
 	"net/http"
-	"os"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,8 +20,6 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/store"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.uber.org/zap"
 
 	"github.com/devXpro/whatsapp/internal/account"
@@ -129,46 +125,27 @@ type Account struct {
 
 var _ account.Account = (*Account)(nil)
 
-// NewOpener returns the account.Opener of the worker process: it reads the database URL from p.DBURLFile, opens
-// the person's message store (msgstore) and sealed whatsmeow store (wastore) there and starts the Account.
+// NewOpener returns the account.Opener of the worker process: it opens the person's message store (msgstore) and
+// sealed whatsmeow store (wastore) over the records link and starts the Account.
 func NewOpener(log *zap.Logger) account.Opener {
-	return func(ctx context.Context, p account.WorkerParams) (account.Account, error) {
-		raw, err := os.ReadFile(p.DBURLFile)
+	return func(ctx context.Context, p account.WorkerParams, rec account.Records) (account.Account, error) {
+		ms, err := msgstore.OpenRemote(rec, p.Account, p.Person, p.DataKey, msgstore.Options{Retention: p.Retention})
 		if err != nil {
-			return nil, errors.New("worker: the database URL file cannot be read")
+			return nil, errors.New("worker: the message store does not open")
 		}
-		mc, err := mongo.Connect(options.Client().ApplyURI(strings.TrimSpace(string(raw))).
-			SetServerSelectionTimeout(10 * time.Second).SetTimeout(30 * time.Second))
-		clear(raw)
+		devs, err := wastore.OpenRemote(rec, p.Account, p.Person, p.DataKey)
 		if err != nil {
-			return nil, errors.New("worker: the database URL is not usable")
-		}
-		db := mc.Database(p.DBName)
-		fail := func(err error) (account.Account, error) {
-			_ = mc.Disconnect(context.WithoutCancel(ctx))
-			return nil, err
-		}
-		ms, err := msgstore.OpenMongo(ctx, db, p.Account, p.Person, p.DataKey, msgstore.Options{Retention: p.Retention})
-		if err != nil {
-			return fail(errors.New("worker: the message store does not open"))
-		}
-		devs, err := wastore.Open(ctx, db, p.Account, p.Person, p.DataKey)
-		if err != nil {
-			return fail(errors.New("worker: the device store does not open"))
+			return nil, errors.New("worker: the device store does not open")
 		}
 		if err := devs.FillLIDCache(ctx); err != nil {
-			return fail(errors.New("worker: the device store cannot be read"))
+			return nil, errors.New("worker: the device store cannot be read")
 		}
 		a, err := New(ctx, Deps{Account: p.Account, Person: p.Person, Devices: devs, Messages: ms, Log: log,
 			Retention: p.Retention, NewClient: NewWhatsmeowClient(logx.WithZerolog(context.WithoutCancel(ctx), orNop(log)),
 				netguard.NewHTTPClient())})
 		if err != nil {
-			return fail(err)
+			return nil, err
 		}
-		go func() {
-			<-ctx.Done()
-			_ = mc.Disconnect(context.WithoutCancel(ctx))
-		}()
 		return a, nil
 	}
 }

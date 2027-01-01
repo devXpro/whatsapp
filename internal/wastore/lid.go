@@ -80,7 +80,7 @@ func (s *Store) lidMapping(ctx context.Context, source types.JID, targetServer s
 		}
 	} else {
 		ps, err = all[lidPayload](ctx, s, collLIDMap, query{filter: filter{G: [][]byte{s.pnGroup(source.User)}},
-			limit: 1})
+			Limit: 1})
 	}
 	if err != nil {
 		return types.JID{}, err

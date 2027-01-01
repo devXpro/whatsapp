@@ -310,4 +310,5 @@ var (
 	ErrInvalidPhone  error = &Error{Code: "invalid_phone"}
 	ErrRateLimited   error = &Error{Code: "rate_limited"} // WhatsApp's own limit (e.g. 463 reachout timelock)
 	ErrUnavailable   error = &Error{Code: "unavailable"}  // the worker is down or restarting
+	ErrFull          error = &Error{Code: "full"}         // the hub runs as many workers as its admin allows
 )

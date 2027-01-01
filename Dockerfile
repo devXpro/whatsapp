@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # The Family Hub module image: one static binary on distroless, run as a numeric non-root user. Dependencies are
-# vendored: the hub's deployer builds without network secrets. The module starts its per-person workers from the same
-# binary ("whatsapp worker"), so the image needs no shell and nothing else.
+# vendored: the hub's deployer builds without network secrets. The hub starts each person's worker from the same image
+# ("/whatsapp worker", hub-module.yaml), so it needs no shell and nothing else.
 FROM golang:1.26.12-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS build
 ENV CGO_ENABLED=0 GOTOOLCHAIN=local GOFLAGS=-mod=vendor
 WORKDIR /src

@@ -27,6 +27,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/devXpro/whatsapp/internal/account"
+	"github.com/devXpro/whatsapp/internal/docdb"
 )
 
 // The collections of the store.
@@ -179,31 +180,43 @@ type Sent struct {
 
 // doc is a stored document as the backend keeps it.
 type doc struct {
-	ID        string     `bson:"_id"`
-	Acc       string     `bson:"acc"`
-	Sub       string     `bson:"sub"`
-	Chat      string     `bson:"chat,omitempty"`
-	TS        int64      `bson:"ts"`
-	ExpiresAt *time.Time `bson:"expires_at,omitempty"`
-	Blob      []byte     `bson:"blob,omitempty"`
+	ID        string     `bson:"_id" json:"id"`
+	Acc       string     `bson:"acc" json:"-"` // never crosses the link: each side knows whose documents these are
+	Sub       string     `bson:"sub" json:"-"`
+	Chat      string     `bson:"chat,omitempty" json:"c,omitempty"`
+	TS        int64      `bson:"ts" json:"ts,omitempty"`
+	ExpiresAt *time.Time `bson:"expires_at,omitempty" json:"x,omitzero"`
+	Blob      []byte     `bson:"blob,omitempty" json:"b,omitempty"`
 }
 
-// listQuery selects documents of one person in a collection, newest first.
+// listQuery selects documents of the person in a collection, newest first, then by id.
 type listQuery struct {
-	acc, sub string
-	chat     string    // "" for any
-	before   int64     // only ts < before; 0 for no bound
-	now      time.Time // documents expired at now are left out
-	limit    int       // 0 for no limit
+	Chat   string `json:"c,omitempty"`      // "" for any
+	Before int64  `json:"before,omitempty"` // only ts < Before; 0 for no bound
+	Now    int64  `json:"now"`              // documents expired at Now (Unix milliseconds) are left out
+	Limit  int    `json:"limit,omitempty"`  // 0 for no limit
+	// After is the last document of the page before; nil for the first page. A page starts from a document's place in
+	// the order, never from a count, so documents that come or expire meanwhile neither repeat nor hide others.
+	After *place `json:"after,omitempty"`
 }
 
-// backend stores documents. Every method scopes by acc/sub; get and list leave out documents expired at now.
+// place is a document's place in a listing.
+type place struct {
+	TS int64  `json:"ts"`
+	ID string `json:"id"`
+}
+
+// backend keeps one person's documents; every method is scoped to that person, and get and page leave out documents
+// expired at now (Unix milliseconds). Implementations: the main process over the records link (a worker's), Mongo and
+// memory (the main process's).
 type backend interface {
 	put(ctx context.Context, coll string, d doc) error
-	get(ctx context.Context, coll, id string, now time.Time) (doc, error)
-	list(ctx context.Context, coll string, q listQuery, fn func(doc) error) error
+	// get answers the document with the id, or ErrNotFound.
+	get(ctx context.Context, coll, id string, now int64) (doc, error)
+	// page answers the next documents of q after q.After, as many as one page holds.
+	page(ctx context.Context, coll string, q listQuery) (*docdb.Page[doc], error)
 	del(ctx context.Context, coll, id string) error
-	wipe(ctx context.Context, acc, sub string) error
+	wipe(ctx context.Context) error
 }
 
 // Store is one person's message store. It is safe for concurrent use; read-modify-write sequences are the
@@ -326,6 +339,32 @@ func (s *Store) openDoc(coll string, d doc, v any) error {
 	return s.open(coll, l, d.Blob, v)
 }
 
+// list calls fn with every document q selects, in its order, until fn answers an error.
+func (s *Store) list(ctx context.Context, coll string, q listQuery, fn func(doc) error) error {
+	q.Now = s.now().UnixMilli()
+	for {
+		p, err := s.b.page(ctx, coll, q)
+		if err != nil {
+			return err
+		}
+		for _, d := range p.Records {
+			if err := fn(d); err != nil {
+				return err
+			}
+		}
+		if !p.More || len(p.Records) == 0 {
+			return nil
+		}
+		if q.Limit > 0 {
+			if q.Limit -= len(p.Records); q.Limit <= 0 {
+				return nil
+			}
+		}
+		last := p.Records[len(p.Records)-1]
+		q.After = &place{TS: last.TS, ID: last.ID}
+	}
+}
+
 func backendErr(err error) error {
 	if errors.Is(err, ErrNotFound) {
 		return ErrNotFound
@@ -344,9 +383,13 @@ func (s *Store) PutMessage(ctx context.Context, r Record) error {
 	}
 	var exp *time.Time
 	if s.retention > 0 {
+		now := s.now()
 		e := r.Msg.Time.Add(s.retention)
-		if !e.After(s.now()) {
+		if !e.After(now) {
 			return ErrExpired
+		}
+		if last := now.Add(s.retention); e.After(last) { // a message from a clock that is ahead
+			e = last
 		}
 		exp = &e
 	}
@@ -367,7 +410,7 @@ func (s *Store) PutMessage(ctx context.Context, r Record) error {
 // GetMessage answers one message, or ErrNotFound.
 func (s *Store) GetMessage(ctx context.Context, chat, id string) (Record, error) {
 	l := s.lookup("msg", chat, id)
-	d, err := s.b.get(ctx, CollMessages, s.docID(l), s.now())
+	d, err := s.b.get(ctx, CollMessages, s.docID(l), s.now().UnixMilli())
 	if err != nil {
 		return Record{}, backendErr(err)
 	}
@@ -383,12 +426,12 @@ func (s *Store) GetMessage(ctx context.Context, chat, id string) (Record, error)
 
 // Messages answers a chat's messages, newest first: at most limit (0: all), only older than before when set.
 func (s *Store) Messages(ctx context.Context, chat string, before time.Time, limit int) ([]Record, error) {
-	q := listQuery{acc: s.acc, sub: s.sub, chat: s.lookup("chat", chat), now: s.now(), limit: limit}
+	q := listQuery{Chat: s.lookup("chat", chat), Limit: limit}
 	if !before.IsZero() {
-		q.before = before.UnixMilli()
+		q.Before = before.UnixMilli()
 	}
 	var out []Record
-	err := s.b.list(ctx, CollMessages, q, func(d doc) error {
+	err := s.list(ctx, CollMessages, q, func(d doc) error {
 		var r Record
 		if err := s.openDoc(CollMessages, d, &r); err != nil {
 			return err
@@ -410,9 +453,8 @@ func (s *Store) Messages(ctx context.Context, chat string, before time.Time, lim
 
 // Scan calls fn with every stored message of the person, newest first, until fn answers an error.
 func (s *Store) Scan(ctx context.Context, fn func(Record) error) error {
-	q := listQuery{acc: s.acc, sub: s.sub, now: s.now()}
 	var fnErr error
-	err := s.b.list(ctx, CollMessages, q, func(d doc) error {
+	err := s.list(ctx, CollMessages, listQuery{}, func(d doc) error {
 		var r Record
 		if err := s.openDoc(CollMessages, d, &r); err != nil {
 			return err
@@ -458,7 +500,7 @@ func (s *Store) PutChat(ctx context.Context, c Chat) error {
 // GetChat answers one chat, or ErrNotFound.
 func (s *Store) GetChat(ctx context.Context, jid string) (Chat, error) {
 	l := s.lookup("chat", jid)
-	d, err := s.b.get(ctx, CollChats, s.docID(l), s.now())
+	d, err := s.b.get(ctx, CollChats, s.docID(l), s.now().UnixMilli())
 	if err != nil {
 		return Chat{}, backendErr(err)
 	}
@@ -475,7 +517,7 @@ func (s *Store) GetChat(ctx context.Context, jid string) (Chat, error) {
 // Chats answers every chat, newest activity first.
 func (s *Store) Chats(ctx context.Context) ([]Chat, error) {
 	var out []Chat
-	err := s.b.list(ctx, CollChats, listQuery{acc: s.acc, sub: s.sub, now: s.now()}, func(d doc) error {
+	err := s.list(ctx, CollChats, listQuery{}, func(d doc) error {
 		var c Chat
 		if err := s.openDoc(CollChats, d, &c); err != nil {
 			return err
@@ -495,7 +537,7 @@ func (s *Store) Chats(ctx context.Context) ([]Chat, error) {
 // GetSent answers the receipt of a draft key, or ErrNotFound.
 func (s *Store) GetSent(ctx context.Context, key string) (Sent, error) {
 	l := s.lookup("sent", key)
-	d, err := s.b.get(ctx, CollSent, s.docID(l), s.now())
+	d, err := s.b.get(ctx, CollSent, s.docID(l), s.now().UnixMilli())
 	if err != nil {
 		return Sent{}, backendErr(err)
 	}
@@ -530,7 +572,7 @@ const stateLookup = "state"
 
 // PairedAt answers when the device was linked (zero when it is not).
 func (s *Store) PairedAt(ctx context.Context) (time.Time, error) {
-	d, err := s.b.get(ctx, CollState, s.docID(stateLookup), s.now())
+	d, err := s.b.get(ctx, CollState, s.docID(stateLookup), s.now().UnixMilli())
 	if errors.Is(err, ErrNotFound) {
 		return time.Time{}, nil
 	}
@@ -563,7 +605,7 @@ const ownerLookup = "owner"
 // Owner tells whether jid (the linked account's own JID, "<number>@s.whatsapp.net") is the account the stored chats
 // belong to. known is false when no owner is recorded. Only an HMAC of the JID is kept.
 func (s *Store) Owner(ctx context.Context, jid string) (same, known bool, err error) {
-	d, err := s.b.get(ctx, CollState, s.docID(ownerLookup), s.now())
+	d, err := s.b.get(ctx, CollState, s.docID(ownerLookup), s.now().UnixMilli())
 	if errors.Is(err, ErrNotFound) {
 		return false, false, nil
 	}
@@ -594,7 +636,7 @@ func (s *Store) SetOwner(ctx context.Context, jid string) error {
 
 // Wipe deletes every document of the person in every collection.
 func (s *Store) Wipe(ctx context.Context) error {
-	if err := s.b.wipe(ctx, s.acc, s.sub); err != nil {
+	if err := s.b.wipe(ctx); err != nil {
 		return backendErr(err)
 	}
 	return nil

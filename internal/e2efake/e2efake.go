@@ -1,8 +1,8 @@
 // Package e2efake is the person's Account inside a real worker process for the module's end-to-end test
 // (cmd/whatsapp built with the e2e tag): an account/fake, seeded with the fixed markers below, whose pairing
-// completes by itself. It keeps what a real worker keeps in Mongo, sealed with the person's data key: the pairing
-// time (so a restarted worker comes back connected), the chats and messages (msgstore) and a few signal records
-// (wastore), so the test can check the raw documents, the usage and the wipes.
+// completes by itself. It keeps what a real worker keeps over the records link, sealed with the person's data key:
+// the pairing time (so a restarted worker comes back connected), the chats and messages (msgstore) and a few signal
+// records (wastore), so the test can check the raw documents, the usage and the wipes.
 //
 // The production binary never imports this package: only cmd/whatsapp/e2e_opener.go does, behind the e2e build tag,
 // and the end-to-end test checks the dependency list of the untagged build.
@@ -11,17 +11,13 @@ package e2efake
 import (
 	"bytes"
 	"context"
-	"errors"
 	"image"
 	"image/color"
 	"image/png"
-	"os"
 	"strings"
 	"sync"
 	"time"
 
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.uber.org/zap"
 
 	"github.com/devXpro/whatsapp/internal/account"
@@ -70,21 +66,12 @@ const linkedAgo = 48 * time.Hour
 
 // NewOpener is the e2e worker's account.Opener (the signature of worker.NewOpener).
 func NewOpener(_ *zap.Logger) account.Opener {
-	return func(ctx context.Context, p account.WorkerParams) (account.Account, error) {
-		raw, err := os.ReadFile(p.DBURLFile)
-		if err != nil {
-			return nil, errors.New("e2efake: the database URL file cannot be read")
-		}
-		mc, err := mongo.Connect(options.Client().ApplyURI(strings.TrimSpace(string(raw))))
-		if err != nil {
-			return nil, errors.New("e2efake: the database URL is not usable")
-		}
-		db := mc.Database(p.DBName)
-		ms, err := msgstore.OpenMongo(ctx, db, p.Account, p.Person, p.DataKey, msgstore.Options{Retention: p.Retention})
+	return func(ctx context.Context, p account.WorkerParams, rec account.Records) (account.Account, error) {
+		ms, err := msgstore.OpenRemote(rec, p.Account, p.Person, p.DataKey, msgstore.Options{Retention: p.Retention})
 		if err != nil {
 			return nil, err
 		}
-		ws, err := wastore.Open(ctx, db, p.Account, p.Person, p.DataKey)
+		ws, err := wastore.OpenRemote(rec, p.Account, p.Person, p.DataKey)
 		if err != nil {
 			return nil, err
 		}
@@ -96,10 +83,6 @@ func NewOpener(_ *zap.Logger) account.Opener {
 		if !pairedAt.IsZero() {
 			a.connect(ctx, pairedAt)
 		}
-		go func() {
-			<-ctx.Done()
-			_ = mc.Disconnect(context.WithoutCancel(ctx))
-		}()
 		return a, nil
 	}
 }
@@ -121,11 +104,12 @@ func (a *Account) StartPairing(ctx context.Context, phone string) (account.Pairi
 	}
 	go func() {
 		time.Sleep(PairDelay)
-		if !a.CompletePairing() {
-			return
-		}
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
+		// The link shows only once everything of it is stored (connect), so nobody sees it without its backdated time.
+		if st, err := a.Status(ctx); err != nil || st.State != account.StatePairing {
+			return
+		}
 		pairedAt := time.Now().Add(-linkedAgo)
 		if err := a.ms.SetPairedAt(ctx, pairedAt); err != nil {
 			return

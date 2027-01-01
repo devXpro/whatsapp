@@ -216,7 +216,7 @@ func (s *Service) Prepare(ctx context.Context, c Caller, in Draft) (string, erro
 		}
 		d := &draft{id: "d_" + strings.ToLower(rand.Text()[:10]), chat: ch, text: in.Text, replyTo: in.ReplyTo,
 			att: att, made: s.now()}
-		if err := s.resolve(ctx, a, att); err != nil {
+		if err := s.resolve(ctx, c, a, att); err != nil {
 			return "", err
 		}
 		if in.ReplyTo != "" {

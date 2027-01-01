@@ -3,6 +3,9 @@ package wastore
 import (
 	"context"
 	"errors"
+	"slices"
+
+	"github.com/devXpro/whatsapp/internal/docdb"
 )
 
 // The collections of the store, one per upstream table. Every record carries the person's acc and sub.
@@ -62,31 +65,41 @@ var collections = []collection{
 // record is a stored document. ID is "<acc>/<sub>/<lookup>": the lookup is the hex HMAC of the record's key (or a
 // fixed name for a person's single records), and it is the record part of the sealed value's associated data.
 type record struct {
-	ID  string `bson:"_id"`
-	Acc string `bson:"acc"`
-	Sub string `bson:"sub"`
-	G   []byte `bson:"g,omitempty"` // group lookup: the records deleted or migrated together (e.g. one phone's sessions)
-	P   []byte `bson:"p,omitempty"` // parent lookup: the records deleted with their parent (an app-state collection's MACs)
-	N   int64  `bson:"n"`           // a plain number the queries sort or compare by; 0 when unused
-	F   bool   `bson:"f"`           // a plain flag (a prekey's uploaded mark)
-	V   []byte `bson:"v"`           // the sealed value
+	ID  string `bson:"_id" json:"id"`
+	Acc string `bson:"acc" json:"-"` // never crosses the link: each side knows whose records these are
+	Sub string `bson:"sub" json:"-"`
+	G   []byte `bson:"g,omitempty" json:"g,omitzero"` // group lookup: the records deleted or migrated together (e.g. one phone's sessions)
+	P   []byte `bson:"p,omitempty" json:"p,omitzero"` // parent lookup: the records deleted with their parent (an app-state collection's MACs)
+	N   int64  `bson:"n" json:"n,omitempty"`          // a plain number the queries sort or compare by; 0 when unused
+	F   bool   `bson:"f" json:"f,omitempty"`          // a plain flag (a prekey's uploaded mark)
+	V   []byte `bson:"v" json:"v"`                    // the sealed value
 }
 
 // filter selects some of the person's records of a collection; the zero filter selects all of them.
 type filter struct {
-	G     [][]byte // any of these group lookups
-	P     []byte
-	NLt   *int64 // n < NLt
-	NLte  *int64 // n <= NLte
-	F     *bool
-	NotID string
+	IDs   []string `json:"ids,omitzero"` // any of these record ids
+	G     [][]byte `json:"g,omitzero"`   // any of these group lookups
+	P     []byte   `json:"p,omitzero"`
+	NLt   *int64   `json:"lt,omitempty"`  // n < NLt
+	NLte  *int64   `json:"lte,omitempty"` // n <= NLte
+	F     *bool    `json:"f,omitempty"`
+	NotID string   `json:"not,omitempty"`
 }
 
 // query is a filter with an order (by n, then by id) and a limit (0: none).
 type query struct {
 	filter
-	sort  int // 1 ascending, -1 descending, 0 by id
-	limit int
+	Sort  int `json:"sort,omitempty"` // 1 ascending, -1 descending, 0 by id
+	Limit int `json:"limit,omitempty"`
+	// After is the last record of the page before; nil for the first page. A page starts from a record's place in the
+	// order, never from a count, so records that come or go meanwhile neither repeat nor hide others.
+	After *place `json:"after,omitempty"`
+}
+
+// place is a record's place in a query's order.
+type place struct {
+	N  int64  `json:"n"`
+	ID string `json:"id"`
 }
 
 type opKind int
@@ -101,29 +114,29 @@ const (
 
 // op is one write of an ordered batch.
 type op struct {
-	kind opKind
-	rec  record
-	id   string
-	f    filter
-	flag bool
+	Kind opKind `json:"k"`
+	Rec  record `json:"r,omitzero"`
+	ID   string `json:"id,omitempty"`
+	F    filter `json:"f,omitzero"`
+	Flag bool   `json:"flag,omitempty"`
 }
 
-func putOp(r record) op                { return op{kind: opPut, rec: r} }
-func putIfAbsentOp(r record) op        { return op{kind: opPutIfAbsent, rec: r} }
-func deleteOp(id string) op            { return op{kind: opDelete, id: id} }
-func deleteWhereOp(f filter) op        { return op{kind: opDeleteWhere, f: f} }
-func setFlagOp(f filter, flag bool) op { return op{kind: opSetFlag, f: f, flag: flag} }
+func putOp(r record) op                { return op{Kind: opPut, Rec: r} }
+func putIfAbsentOp(r record) op        { return op{Kind: opPutIfAbsent, Rec: r} }
+func deleteOp(id string) op            { return op{Kind: opDelete, ID: id} }
+func deleteWhereOp(f filter) op        { return op{Kind: opDeleteWhere, F: f} }
+func setFlagOp(f filter, flag bool) op { return op{Kind: opSetFlag, F: f, Flag: flag} }
 
 // errExists is a backend's answer to insert when the id is taken.
 var errExists = errors.New("wastore: the record exists")
 
-// backend keeps one person's records; every method is scoped to that person. Implementations: Mongo and memory.
+// backend keeps one person's records; every method is scoped to that person. Implementations: the main
+// process over the records link (a worker's), Mongo and memory (the main process's).
 type backend interface {
 	// get answers the record with the id, or nil.
 	get(ctx context.Context, coll, id string) (*record, error)
-	// getMany answers the records with these ids that exist, in no particular order.
-	getMany(ctx context.Context, coll string, ids []string) ([]record, error)
-	find(ctx context.Context, coll string, q query) ([]record, error)
+	// page answers the next records of q after q.After, as many as one page holds.
+	page(ctx context.Context, coll string, q query) (*docdb.Page[record], error)
 	count(ctx context.Context, coll string, f filter) (int64, error)
 	// insert adds a record, answering errExists when the id is taken.
 	insert(ctx context.Context, coll string, r record) error
@@ -132,10 +145,45 @@ type backend interface {
 	deleteWhere(ctx context.Context, coll string, f filter) (int64, error)
 	// wipe deletes every record of the person in every collection.
 	wipe(ctx context.Context) error
-	// raw answers every document of every collection of the database (all people) as BSON by collection, for
-	// tests that look for what must never be stored or must be gone.
-	raw(ctx context.Context) (map[string][][]byte, error)
 }
 
 // batch is the size of the chunks for lookups by many ids or group keys.
-const batch = 500
+const batch = docdb.MaxKeys
+
+// paged is a backend with the reads that take several pages.
+type paged struct{ backend }
+
+// find answers every record that q selects, in q's order.
+func (b paged) find(ctx context.Context, coll string, q query) ([]record, error) {
+	var out []record
+	for {
+		p, err := b.page(ctx, coll, q)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p.Records...)
+		if !p.More || len(p.Records) == 0 {
+			return out, nil
+		}
+		if q.Limit > 0 {
+			if q.Limit -= len(p.Records); q.Limit <= 0 {
+				return out, nil
+			}
+		}
+		last := p.Records[len(p.Records)-1]
+		q.After = &place{N: last.N, ID: last.ID}
+	}
+}
+
+// getMany answers the records with these ids that exist, in no particular order.
+func (b paged) getMany(ctx context.Context, coll string, ids []string) ([]record, error) {
+	var out []record
+	for part := range slices.Chunk(ids, batch) {
+		rs, err := b.find(ctx, coll, query{filter: filter{IDs: part}})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rs...)
+	}
+	return out, nil
+}

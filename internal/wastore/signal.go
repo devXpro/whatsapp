@@ -242,7 +242,7 @@ func (p *preKeyPayload) key() (*keys.PreKey, error) {
 
 // nextPreKeyID is one more than the highest stored prekey id (sqlstore's MAX(key_id)+1).
 func (s *Store) nextPreKeyID(ctx context.Context) (uint32, error) {
-	rs, err := s.be.find(ctx, collPreKeys, query{sort: -1, limit: 1})
+	rs, err := s.be.find(ctx, collPreKeys, query{Sort: -1, Limit: 1})
 	if err != nil || len(rs) == 0 {
 		return 1, err
 	}
@@ -278,7 +278,7 @@ func (s *Store) GetOrGenPreKeys(ctx context.Context, count uint32) ([]*keys.PreK
 	s.preKeyMu.Lock()
 	defer s.preKeyMu.Unlock()
 	notUploaded := false
-	ps, err := all[preKeyPayload](ctx, s, collPreKeys, query{filter: filter{F: &notUploaded}, sort: 1, limit: int(count)})
+	ps, err := all[preKeyPayload](ctx, s, collPreKeys, query{filter: filter{F: &notUploaded}, Sort: 1, Limit: int(count)})
 	if err != nil {
 		return nil, err
 	}

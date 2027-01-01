@@ -9,7 +9,8 @@ import (
 	"strings"
 	"sync"
 
-	"go.mongodb.org/mongo-driver/v2/bson"
+	"github.com/devXpro/whatsapp/internal/docdb"
+	"github.com/devXpro/whatsapp/internal/ipc"
 )
 
 // MemoryDB is an in-memory database for any number of people's stores; it behaves as the Mongo one and keeps the
@@ -26,6 +27,11 @@ func NewMemoryDB() *MemoryDB { return &MemoryDB{colls: map[string]map[string]rec
 // Open returns the store of the person acc/sub with this data key on the database.
 func (db *MemoryDB) Open(acc, sub string, dataKey []byte) (*Store, error) {
 	return newStore(&memory{db: db, acc: acc, sub: sub}, acc, sub, dataKey)
+}
+
+// Serve is the main process's side of OpenRemote for the person p (Valid) on the database.
+func (db *MemoryDB) Serve(p docdb.Person, spend docdb.Spend) ipc.Handler {
+	return server{be: &memory{db: db, acc: p.Acc, sub: p.Sub}, person: p, spend: spend}.handle
 }
 
 // NewMemory returns one person's store on an in-memory database of its own.
@@ -63,6 +69,8 @@ func (m *memory) match(r record, f filter) bool {
 	switch {
 	case !m.mine(r):
 		return false
+	case f.IDs != nil && !slices.Contains(f.IDs, r.ID):
+		return false
 	case f.G != nil && !slices.ContainsFunc(f.G, func(g []byte) bool { return bytes.Equal(g, r.G) }):
 		return false
 	case f.P != nil && !bytes.Equal(f.P, r.P):
@@ -93,42 +101,33 @@ func (m *memory) get(ctx context.Context, coll, id string) (*record, error) {
 	return &r, nil
 }
 
-func (m *memory) getMany(ctx context.Context, coll string, ids []string) ([]record, error) {
+func (m *memory) page(ctx context.Context, coll string, q query) (*docdb.Page[record], error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	m.db.mu.Lock()
 	defer m.db.mu.Unlock()
-	c := m.coll(coll)
-	var out []record
-	for _, id := range ids {
-		if r, ok := c[id]; ok && m.mine(r) {
-			out = append(out, clone(r))
-		}
-	}
-	return out, nil
-}
-
-func (m *memory) find(ctx context.Context, coll string, q query) ([]record, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	m.db.mu.Lock()
-	defer m.db.mu.Unlock()
-	var out []record
-	for _, r := range m.coll(coll) {
-		if m.match(r, q.filter) {
-			out = append(out, clone(r))
-		}
-	}
-	slices.SortFunc(out, func(a, b record) int {
-		if c := cmp.Compare(a.N, b.N) * q.sort; c != 0 {
+	compare := func(a, b place) int {
+		if c := cmp.Compare(a.N, b.N) * q.Sort; c != 0 {
 			return c
 		}
 		return strings.Compare(a.ID, b.ID)
-	})
-	if q.limit > 0 && len(out) > q.limit {
-		out = out[:q.limit]
+	}
+	var all []record
+	for _, r := range m.coll(coll) {
+		if m.match(r, q.filter) && (q.After == nil || compare(place{r.N, r.ID}, *q.After) > 0) {
+			all = append(all, r)
+		}
+	}
+	slices.SortFunc(all, func(a, b record) int { return compare(place{a.N, a.ID}, place{b.N, b.ID}) })
+	if n := docdb.PageLimit(q.Limit); len(all) > n {
+		all = all[:n]
+	}
+	out := &docdb.Page[record]{}
+	for _, r := range all {
+		if !out.Add(clone(r), len(r.V)) {
+			break
+		}
 	}
 	return out, nil
 }
@@ -170,23 +169,23 @@ func (m *memory) write(ctx context.Context, coll string, ops []op) error {
 	defer m.db.mu.Unlock()
 	c := m.coll(coll)
 	for _, o := range ops {
-		switch o.kind {
+		switch o.Kind {
 		case opPut:
-			c[o.rec.ID] = clone(o.rec)
+			c[o.Rec.ID] = clone(o.Rec)
 		case opPutIfAbsent:
-			if _, ok := c[o.rec.ID]; !ok {
-				c[o.rec.ID] = clone(o.rec)
+			if _, ok := c[o.Rec.ID]; !ok {
+				c[o.Rec.ID] = clone(o.Rec)
 			}
 		case opDelete:
-			if r, ok := c[o.id]; ok && m.mine(r) {
-				delete(c, o.id)
+			if r, ok := c[o.ID]; ok && m.mine(r) {
+				delete(c, o.ID)
 			}
 		case opDeleteWhere:
-			maps.DeleteFunc(c, func(_ string, r record) bool { return m.match(r, o.f) })
+			maps.DeleteFunc(c, func(_ string, r record) bool { return m.match(r, o.F) })
 		case opSetFlag:
 			for id, r := range c {
-				if m.match(r, o.f) {
-					r.F = o.flag
+				if m.match(r, o.F) {
+					r.F = o.Flag
 					c[id] = r
 				}
 			}
@@ -222,23 +221,4 @@ func (m *memory) wipe(ctx context.Context) error {
 		maps.DeleteFunc(c, func(_ string, r record) bool { return m.mine(r) })
 	}
 	return nil
-}
-
-func (m *memory) raw(ctx context.Context) (map[string][][]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	m.db.mu.Lock()
-	defer m.db.mu.Unlock()
-	out := map[string][][]byte{}
-	for name, c := range m.db.colls {
-		for _, r := range c {
-			b, err := bson.Marshal(r)
-			if err != nil {
-				return nil, err
-			}
-			out[name] = append(out[name], b)
-		}
-	}
-	return out, nil
 }

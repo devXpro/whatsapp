@@ -27,10 +27,12 @@ import (
 
 	"github.com/devXpro/family-hub/pkg/conformance"
 	"github.com/devXpro/family-hub/pkg/contract"
+	"github.com/devXpro/family-hub/pkg/contract/requests"
 
 	"github.com/devXpro/whatsapp/internal/account"
 	"github.com/devXpro/whatsapp/internal/account/fake"
 	"github.com/devXpro/whatsapp/internal/core"
+	"github.com/devXpro/whatsapp/internal/hubworker"
 	"github.com/devXpro/whatsapp/internal/server"
 )
 
@@ -66,6 +68,10 @@ type rig struct {
 	mgr     *fake.Manager
 	logs    *buffer
 	answers *buffer // every HTTP answer the module gave
+
+	requests *requests.Client
+	links    *hubworker.Links
+	released chan string // "<id> <reason>" of every release
 }
 
 func newRig(t *testing.T) *rig {
@@ -77,12 +83,14 @@ func newRig(t *testing.T) *rig {
 	require.NoError(t, os.WriteFile(jwks, signer.JWKS(), 0o600))
 	v, err := contract.NewVerifier(contract.VerifierConfig{JWKSFile: jwks, Issuer: issuer, ModuleID: module})
 	require.NoError(t, err)
-	r := &rig{t: t, signer: signer, mgr: fake.NewManager(nil), logs: &buffer{}, answers: &buffer{}}
+	r := &rig{t: t, signer: signer, mgr: fake.NewManager(nil), logs: &buffer{}, answers: &buffer{},
+		requests: requests.New(), links: hubworker.NewLinks(), released: make(chan string, 100)}
 	log := zap.New(zapcore.NewCore(zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()), zapcore.AddSync(r.logs),
 		zapcore.DebugLevel))
 	svc, err := core.New(core.Config{Manager: r.mgr, Store: core.NewMemory(), Log: log, Issuer: issuer})
 	require.NoError(t, err)
-	r.ts = httptest.NewServer(server.New(server.Config{Service: svc, Verifier: v, Log: log, Version: "test"}))
+	r.ts = httptest.NewServer(server.New(server.Config{Service: svc, Verifier: v, Log: log, Version: "test",
+		Requests: r.requests, Links: r.links, Release: func(id, reason string) { r.released <- id + " " + reason }}))
 	t.Cleanup(r.ts.Close)
 	return r
 }
@@ -114,9 +122,13 @@ func conforms(t *testing.T, rep conformance.Report) {
 
 func (r *rig) claims(sub, client, scope, method, target string, body []byte) contract.IdentityClaims {
 	now := time.Now().Unix()
-	return contract.IdentityClaims{Issuer: issuer, Audience: module, Subject: sub, Account: acc, Name: "Test",
+	c := contract.IdentityClaims{Issuer: issuer, Audience: module, Subject: sub, Account: acc, Name: "Test",
 		Role: "member", Client: client, Scope: scope, IssuedAt: now, ExpiresAt: now + 60, ID: rand.Text(),
 		Method: method, Target: target, BodyHash: contract.BodyHash(body)}
+	if scope == contract.ScopeRequests { // about the module as a whole: it names nobody
+		c.Subject, c.Account, c.Name, c.Role = "", "", "", ""
+	}
+	return c
 }
 
 // recording keeps a copy of every answer body.
@@ -243,7 +255,8 @@ func TestConformance(t *testing.T) {
 		Issuer: issuer})
 	conforms(t, rep)
 	for _, check := range []string{"usage: report", "setup: get", "setup: step", "setup: empty put",
-		"refuse: bad identities on setup put", "mcp: tools/list"} {
+		"refuse: bad identities on setup put", "mcp: tools/list", "manifest: workers", "worker release",
+		"refuse: unsigned worker release"} {
 		assert.Contains(t, rep.String(), check)
 	}
 	for _, gone := range []string{"tab:", "form:"} {
@@ -286,7 +299,12 @@ func TestManifestMatchesTheModule(t *testing.T) {
 	assert.Empty(t, m.Forms, "no forms")
 	assert.True(t, m.PersonDelete)
 	assert.True(t, m.Usage)
-	assert.Equal(t, "1.1.0", m.Version)
+	assert.Equal(t, "1.2.0", m.Version)
+	assert.True(t, m.Requests, "the hub polls for the workers the module asks for")
+	require.Contains(t, m.Workers, hubworker.Kind)
+	assert.Equal(t, []string{"/whatsapp", "worker"}, m.Workers[hubworker.Kind].Command)
+	assert.Equal(t, "384m", m.Workers[hubworker.Kind].Limits.Memory)
+	assert.Less(t, hubworker.MemoryLimit, 384<<20, "a worker's soft limit is below its container's")
 
 	// The setup: per person, the steps phone then code, each with its one field, and words for every error code.
 	assert.Equal(t, contract.SetupScopePerson, m.SetupScope)
@@ -301,29 +319,35 @@ func TestManifestMatchesTheModule(t *testing.T) {
 	assert.Equal(t, []string{core.FieldCode, contract.FieldCode, core.StepCode},
 		[]string{code.Key, code.Type, code.Step})
 	assert.False(t, code.Required)
+	langs := []string{"en", "ru", "uk"} // every text of the setup, in all of them
 	var errCodes []string
 	for c, words := range m.SetupErrors {
 		errCodes = append(errCodes, c)
-		assert.NotEmpty(t, words["en"], c)
-		assert.NotEmpty(t, words["ru"], c)
+		for _, lang := range langs {
+			assert.NotEmpty(t, words[lang], "%s %s", c, lang)
+		}
 	}
 	slices.Sort(errCodes)
 	want = slices.Clone(core.SetupErrors)
 	slices.Sort(want)
 	assert.Equal(t, want, errCodes, "words for exactly the codes the setup answers")
 	for _, st := range m.SetupSteps {
-		assert.NotEmpty(t, st.Note["en"], st.ID)
-		assert.NotEmpty(t, st.Note["ru"], st.ID)
+		for _, lang := range langs {
+			assert.NotEmpty(t, st.Note[lang], "%s %s", st.ID, lang)
+		}
 	}
 	assert.Contains(t, m.SetupSteps[1].Note["en"], "Link with phone number instead")
-	for _, lang := range []string{"en", "ru"} {
+	for _, lang := range langs {
 		note := m.SetupSteps[0].Note[lang]
 		assert.Contains(t, note, "180", lang)
 		assert.LessOrEqual(t, strings.Count(note, ". "), 1, "at most two short sentences before the field: %s", note)
 	}
 	assert.Contains(t, m.SetupSteps[0].Note["en"], "WhatsApp may restrict")
-	assert.Contains(t, phone.Help["en"], "+48 123 456 789", "an example of the format")
-	assert.Contains(t, phone.Help["ru"], "+48 123 456 789")
+	for _, lang := range langs {
+		assert.Contains(t, phone.Help[lang], "+48 123 456 789", "an example of the format: %s", lang)
+		assert.NotEmpty(t, phone.Label[lang], lang)
+		assert.NotEmpty(t, code.Label[lang], lang)
+	}
 }
 
 func TestInstructions(t *testing.T) {

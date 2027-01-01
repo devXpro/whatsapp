@@ -23,7 +23,7 @@ var methods = []string{mStatus, mStartPairing, mChats, mChat, mMessages, mSearch
 
 func mustEnvelope(tb testing.TB, f frame) []byte {
 	tb.Helper()
-	b, err := encodeEnvelope(f)
+	b, err := encodeEnvelope(f, MaxFrame)
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -289,7 +289,7 @@ func FuzzClientAnswer(f *testing.F) {
 					continue
 				}
 				asked.Add(1)
-				out, err := encodeEnvelope(frame{Kind: kindResponse, ID: fr.ID, Body: json.RawMessage(body), Err: code})
+				out, err := encodeEnvelope(frame{Kind: kindResponse, ID: fr.ID, Body: json.RawMessage(body), Err: code}, MaxFrame)
 				if err != nil {
 					return
 				}
@@ -332,12 +332,13 @@ func FuzzClientAnswer(f *testing.F) {
 // FuzzParamsRoundTrip: whatever fields a person's params hold, what WriteParams sends ReadParams reads back
 // unchanged, or both refuse.
 func FuzzParamsRoundTrip(f *testing.F) {
-	f.Add("acc", "sub", bytes.Repeat([]byte{1}, 32), "/run/db", "wa", int64(1), true)
-	f.Add(`x"data_key":null`, "s", bytes.Repeat([]byte{0xFF}, 32), "", "", int64(-1), false)
-	f.Add("a", "b", []byte("short"), "", "", int64(0), false)
-	f.Add("\x00", "\xff", bytes.Repeat([]byte{0}, 32), string(bytes.Repeat([]byte("p"), 70000)), "", int64(0), false)
-	f.Fuzz(func(t *testing.T, acc, sub string, key []byte, dbfile, db string, retention int64, debug bool) {
-		in := account.WorkerParams{Account: acc, Person: sub, DataKey: bytes.Clone(key), DBURLFile: dbfile, DBName: db,
+	f.Add("acc", "sub", bytes.Repeat([]byte{1}, 32), int64(1), true)
+	f.Add(`x"data_key":null`, "s", bytes.Repeat([]byte{0xFF}, 32), int64(-1), false)
+	f.Add("a", "b", []byte("short"), int64(0), false)
+	f.Add("\x00", "\xff", bytes.Repeat([]byte{0}, 32), int64(0), false)
+	f.Add("a", string(bytes.Repeat([]byte("p"), 70000)), bytes.Repeat([]byte{2}, 32), int64(0), false)
+	f.Fuzz(func(t *testing.T, acc, sub string, key []byte, retention int64, debug bool) {
+		in := account.WorkerParams{Account: acc, Person: sub, DataKey: bytes.Clone(key),
 			Retention: time.Duration(retention), Debug: debug}
 		var buf bytes.Buffer
 		if err := WriteParams(&buf, &in); err != nil {
@@ -351,7 +352,8 @@ func FuzzParamsRoundTrip(f *testing.F) {
 			// The writer does not check the 64 KiB limit's text size; a refusal on the reading side is fine.
 			return
 		}
-		if out.Account != acc && !validUTF8Differs(acc) || !bytes.Equal(out.DataKey, key) || out.DBName != db && !validUTF8Differs(db) {
+		if out.Account != acc && !validUTF8Differs(acc) || out.Person != sub && !validUTF8Differs(sub) ||
+			!bytes.Equal(out.DataKey, key) || out.Retention != in.Retention || out.Debug != debug {
 			t.Fatal("the params changed on the way")
 		}
 	})

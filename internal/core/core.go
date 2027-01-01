@@ -95,12 +95,20 @@ type Service struct {
 
 	mu     sync.Mutex
 	people map[Caller]*person
+	// erased are the persons, and the families (no Sub), that were deleted lately and when: a setup call that was on
+	// its way then starts nothing for them any more (begin).
+	erased map[Caller]time.Time
 }
+
+// erasedKept is how long a deletion is remembered: longer than any call that was on its way can take.
+const erasedKept = 10 * time.Minute
 
 // person is what the module holds in memory for one person. Lock order: Service.mu, then person.mu.
 type person struct {
 	// send lets one send of the person run at a time, so a draft sent twice at once goes out once.
 	send sync.Mutex
+	// media holds a value per media slot of the module that the person has.
+	media chan struct{}
 
 	mu     sync.Mutex
 	drafts map[string]*draft
@@ -140,7 +148,7 @@ func New(cfg Config) (*Service, error) {
 		return nil, err
 	}
 	return &Service{cfg: cfg, mgr: cfg.Manager, st: cfg.Store, log: cfg.Log, now: cfg.Now, warsaw: warsaw,
-		people: map[Caller]*person{}}, nil
+		people: map[Caller]*person{}, erased: map[Caller]time.Time{}}, nil
 }
 
 // person returns the in-memory record of c, made on first use.
@@ -149,10 +157,32 @@ func (s *Service) person(c Caller) *person {
 	defer s.mu.Unlock()
 	p, ok := s.people[c]
 	if !ok {
-		p = &person{drafts: map[string]*draft{}}
+		p = &person{drafts: map[string]*draft{}, media: make(chan struct{}, maxPersonMedia)}
 		s.people[c] = p
 	}
 	return p
+}
+
+// erasedAt notes that c (or, with no Sub, every person of the family) is being deleted now.
+func (s *Service) erasedAt(c Caller) {
+	s.mu.Lock()
+	s.erased[c] = s.now()
+	s.mu.Unlock()
+}
+
+var errErased = errors.New("core: the person was deleted meanwhile")
+
+// begin is the Manager's Get for a call of c that came at since, or errErased when c was deleted after that. Both are
+// one step: a worker that begins is either there when the deletion looks for it, or does not begin.
+func (s *Service) begin(ctx context.Context, c Caller, since time.Time) (account.Account, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, gone := range []Caller{c, {Acc: c.Acc}} {
+		if at, ok := s.erased[gone]; ok && !since.After(at) {
+			return nil, errErased
+		}
+	}
+	return s.mgr.Get(ctx, c.Acc, c.Sub)
 }
 
 // drop forgets everything of c in memory.
@@ -188,6 +218,11 @@ func (s *Service) Sweep() {
 	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for c, at := range s.erased {
+		if now.Sub(at) >= erasedKept {
+			delete(s.erased, c)
+		}
+	}
 	for c, p := range s.people {
 		p.mu.Lock()
 		for id, d := range p.drafts {
@@ -195,7 +230,7 @@ func (s *Service) Sweep() {
 				delete(p.drafts, id)
 			}
 		}
-		empty := len(p.drafts) == 0 && now.Sub(p.codeUntil) >= time.Hour
+		empty := len(p.drafts) == 0 && now.Sub(p.codeUntil) >= time.Hour && len(p.media) == 0
 		p.mu.Unlock()
 		if empty && p.send.TryLock() { // nobody sends right now
 			delete(s.people, c)

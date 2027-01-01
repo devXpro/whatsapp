@@ -58,7 +58,7 @@ func (s *Store) GetAppStateSyncKey(ctx context.Context, id []byte) (*store.AppSt
 
 // GetLatestAppStateSyncKeyID implements store.AppStateSyncKeyStore: the id of the newest key; nil when there is none.
 func (s *Store) GetLatestAppStateSyncKeyID(ctx context.Context) ([]byte, error) {
-	ps, err := all[appStateKeyPayload](ctx, s, collAppStateKeys, query{sort: -1, limit: 1})
+	ps, err := all[appStateKeyPayload](ctx, s, collAppStateKeys, query{Sort: -1, Limit: 1})
 	if err != nil || len(ps) == 0 {
 		return nil, err
 	}
@@ -67,7 +67,7 @@ func (s *Store) GetLatestAppStateSyncKeyID(ctx context.Context) ([]byte, error) 
 
 // GetAllAppStateSyncKeys implements store.AppStateSyncKeyStore: newest first.
 func (s *Store) GetAllAppStateSyncKeys(ctx context.Context) ([]*store.AppStateSyncKey, error) {
-	ps, err := all[appStateKeyPayload](ctx, s, collAppStateKeys, query{sort: -1})
+	ps, err := all[appStateKeyPayload](ctx, s, collAppStateKeys, query{Sort: -1})
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +177,7 @@ func (s *Store) DeleteAppStateMutationMACs(ctx context.Context, name string, ind
 // GetAppStateMutationMAC implements store.AppStateStore: the value MAC of the newest version; nil when none.
 func (s *Store) GetAppStateMutationMAC(ctx context.Context, name string, indexMAC []byte) ([]byte, error) {
 	ps, err := all[mutationMACPayload](ctx, s, collAppStateMACs,
-		query{filter: filter{G: [][]byte{s.macGroup(name, indexMAC)}}, sort: -1, limit: 1})
+		query{filter: filter{G: [][]byte{s.macGroup(name, indexMAC)}}, Sort: -1, Limit: 1})
 	if err != nil || len(ps) == 0 {
 		return nil, err
 	}

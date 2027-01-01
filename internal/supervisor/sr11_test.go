@@ -11,72 +11,63 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/devXpro/whatsapp/internal/account"
 	"github.com/devXpro/whatsapp/internal/vault"
 )
 
 // SR-W-L3: a sign-out whose request ended early (the person left the page, the hub's 90 s timeout) still happens:
 // the worker logs out, the records are wiped and the key is gone.
 func TestSR11CanceledSignOutStillHappens(t *testing.T) {
-	who := vault.Person{Account: "acc", Person: "sub"}
 	r := newRig(t, func(c *Config) {
 		c.Wipe = func(ctx context.Context, _, _ string) error { return ctx.Err() } // as Mongo with a dead context
-	}, who)
-	a, err := r.sup.Get(bg(), "acc", "sub")
-	require.NoError(t, err)
-	_, err = a.Status(bg())
-	require.NoError(t, err)
+	}, her)
+	up(t, r.get(t, her))
 
 	ctx, cancel := context.WithCancel(bg())
 	cancel()
-	require.NoError(t, r.sup.Forget(ctx, "acc", "sub"))
-	assert.EqualValues(t, 1, r.world.logouts.Load(), "the worker logged out: the device is unlinked")
-	assert.False(t, r.keys.has(who), "the key is gone")
-	_, found, err := r.sup.Peek(bg(), "acc", "sub")
+	require.NoError(t, r.sup.Forget(ctx, her.Account, her.Person))
+	assert.EqualValues(t, 1, r.hub.logouts.Load(), "the worker logged out: the device is unlinked")
+	assert.False(t, r.keys.has(her), "the key is gone")
+	_, found, err := r.sup.Peek(bg(), her.Account, her.Person)
 	require.NoError(t, err)
 	assert.False(t, found)
 }
 
 // SR-W-M2: a person who only ever asked for a code (it expired, was never typed, or WhatsApp refused it) is let go
-// once their worker has been idle and unlinked for IdleUnlinked: the key and the worker go, so the module's worker
-// limit (across every family) is free for the next person. A linked person, a person asked for recently, and a
-// person whose worker is not up are kept.
+// once their worker has been idle and unlinked for IdleUnlinked: the key and the worker go, so the hub's limit (across
+// every family) has room for the next person. A linked person, a person asked for recently, and a person whose worker
+// is not up are kept.
 func TestSR11AbandonedPairingsFreeTheWorkers(t *testing.T) {
-	r := newRig(t, func(c *Config) { c.MaxWorkers = 3 })
+	r := newRig(t, nil)
+	r.hub.set(func(h *fakeHub) { h.limit = 3 })
 	tried := []vault.Person{{Account: "fam_a", Person: "tried_once"}, {Account: "fam_a", Person: "tried_too"}}
 	linked := vault.Person{Account: "fam_c", Person: "linked"}
-	for _, p := range append(append([]vault.Person{}, tried...), linked) {
-		if p != linked {
-			r.world.setUnpaired(p, true)
-		}
-		a, err := r.sup.Get(bg(), p.Account, p.Person) // core.pair: Get, then StartPairing
-		require.NoError(t, err)
-		_, err = a.Status(bg()) // up
-		require.NoError(t, err)
+	for _, p := range tried {
+		r.hub.setUnpaired(p, true)
+		up(t, r.get(t, p))
 	}
-	_, err := r.sup.Get(bg(), "fam_b", "wants_to_link")
-	require.ErrorIs(t, err, ErrTooManyWorkers, "the limit is reached")
+	up(t, r.get(t, linked))
+	wants := vault.Person{Account: "fam_b", Person: "wants_to_link"}
+	_, err := r.get(t, wants).Status(bg())
+	require.ErrorIs(t, err, account.ErrFull, "the limit is reached")
 
 	r.sup.Reap(bg())
-	assert.Zero(t, r.world.logouts.Load(), "nobody is let go before IdleUnlinked")
+	assert.Zero(t, r.hub.logouts.Load(), "nobody is let go before IdleUnlinked")
 
 	r.clock.Advance(time.Minute)
-	_, err = r.sup.Get(bg(), tried[1].Account, tried[1].Person) // asked for again: perhaps a pairing starts now
-	require.NoError(t, err)
+	r.get(t, tried[1]) // asked for again: perhaps a pairing starts now
 	r.sup.Reap(bg())
 	assert.False(t, r.keys.has(tried[0]), "an abandoned pairing's key is gone")
 	assert.True(t, r.keys.has(tried[1]), "a person asked for within IdleUnlinked stays")
 	assert.True(t, r.keys.has(linked), "a linked person stays")
 	assert.Contains(t, r.log.String(), "an unlinked worker was let go")
 
-	b, err := r.sup.Get(bg(), "fam_b", "wants_to_link")
-	require.NoError(t, err, "the freed slot")
-	_, err = b.Status(bg())
-	require.NoError(t, err)
+	up(t, r.get(t, wants)) // the freed place
 
 	r.clock.Advance(time.Minute)
 	r.sup.Reap(bg())
 	assert.False(t, r.keys.has(tried[1]))
-	r.world.setUnpaired(linked, true) // not paired, yet up: an idle unlinked worker too
+	r.hub.setUnpaired(linked, true) // not paired, yet up: an idle unlinked worker too
 	r.clock.Advance(time.Minute)
 	r.sup.Reap(bg())
 	assert.False(t, r.keys.has(linked))
@@ -87,15 +78,13 @@ func TestSR11AbandonedPairingsFreeTheWorkers(t *testing.T) {
 
 // Reap skips a worker that is not up (starting, down, crash-looping): it cannot tell what it holds.
 func TestReapSkipsAWorkerThatIsNotUp(t *testing.T) {
-	who := vault.Person{Account: "acc", Person: "sub"}
-	r := newRig(t, nil, who)
-	r.world.noReady.Store(true)
-	r.world.setUnpaired(who, true)
-	_, err := r.sup.Get(bg(), who.Account, who.Person)
-	require.NoError(t, err)
+	r := newRig(t, nil, her)
+	r.hub.noOpen.Store(true)
+	r.hub.setUnpaired(her, true)
+	r.get(t, her)
 	r.clock.wait(t) // the first start failed: down, waiting for its restart
 	r.clock.Advance(time.Minute)
 	r.sup.Reap(bg())
-	assert.True(t, r.keys.has(who))
-	assert.Zero(t, r.world.logouts.Load())
+	assert.True(t, r.keys.has(her))
+	assert.Zero(t, r.hub.logouts.Load())
 }

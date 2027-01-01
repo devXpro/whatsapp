@@ -4,48 +4,36 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
-)
 
-// Open returns the store of the person acc/sub with this data key in the module's database, making sure the
-// indexes exist (idempotent).
-func Open(ctx context.Context, db *mongo.Database, acc, sub string, dataKey []byte) (*Store, error) {
-	if db == nil {
-		return nil, errors.New("wastore: no database")
-	}
-	if err := EnsureIndexes(ctx, db); err != nil {
-		return nil, err
-	}
-	return newStore(&mongoBackend{db: db, acc: acc, sub: sub}, acc, sub, dataKey)
-}
+	"github.com/devXpro/whatsapp/internal/docdb"
+)
 
 // WipePerson deletes every record of the person acc/sub in db without their data key: the main process does it when
 // it forgets a person whose worker is down.
-func WipePerson(ctx context.Context, db *mongo.Database, acc, sub string) error {
-	if db == nil || acc == "" || sub == "" {
+func WipePerson(ctx context.Context, db docdb.DB, acc, sub string) error {
+	p := docdb.Person{Acc: acc, Sub: sub}
+	if db == nil || !p.Valid() {
 		return errors.New("wastore: a wipe needs a database, an account and a person id")
 	}
-	return (&mongoBackend{db: db, acc: acc, sub: sub}).wipe(ctx)
+	return (&mongoBackend{db: db, person: p}).wipe(ctx)
 }
 
 // EnsureIndexes creates the indexes of every collection; it does nothing when they exist.
-func EnsureIndexes(ctx context.Context, db *mongo.Database) error {
+func EnsureIndexes(ctx context.Context, db docdb.DB) error {
 	for _, c := range collections {
-		models := []mongo.IndexModel{{Keys: bson.D{{Key: "acc", Value: 1}, {Key: "sub", Value: 1}}}}
+		idx := []docdb.Index{{Keys: bson.D{{Key: "acc", Value: 1}, {Key: "sub", Value: 1}}}}
 		for _, field := range []struct {
 			name string
 			on   bool
 		}{{"g", c.g}, {"p", c.p}, {"n", c.n}} {
 			if field.on {
-				models = append(models, mongo.IndexModel{
+				idx = append(idx, docdb.Index{
 					Keys: bson.D{{Key: "acc", Value: 1}, {Key: "sub", Value: 1}, {Key: field.name, Value: 1}}})
 			}
 		}
-		if _, err := db.Collection(c.name).Indexes().CreateMany(ctx, models); err != nil {
+		if err := db.CreateIndexes(ctx, c.name, idx); err != nil {
 			return fmt.Errorf("wastore: creating the indexes of %s: %w", c.name, err)
 		}
 	}
@@ -54,24 +42,17 @@ func EnsureIndexes(ctx context.Context, db *mongo.Database) error {
 
 // mongoBackend is one person's records in the module's database.
 type mongoBackend struct {
-	db       *mongo.Database
-	acc, sub string
+	db     docdb.DB
+	person docdb.Person
 }
 
 var _ backend = (*mongoBackend)(nil)
 
-func (m *mongoBackend) c(name string) *mongo.Collection { return m.db.Collection(name) }
-
-func (m *mongoBackend) person() bson.D {
-	return bson.D{{Key: "acc", Value: m.acc}, {Key: "sub", Value: m.sub}}
-}
-
-func (m *mongoBackend) byID(id string) bson.D {
-	return append(bson.D{{Key: "_id", Value: id}}, m.person()...)
-}
-
 func (m *mongoBackend) where(f filter) bson.D {
-	d := m.person()
+	d := m.person.Filter()
+	if f.IDs != nil {
+		d = append(d, bson.E{Key: "_id", Value: bson.D{{Key: "$in", Value: f.IDs}}})
+	}
 	if f.G != nil {
 		d = append(d, bson.E{Key: "g", Value: bson.D{{Key: "$in", Value: f.G}}})
 	}
@@ -92,9 +73,38 @@ func (m *mongoBackend) where(f filter) bson.D {
 		d = append(d, bson.E{Key: "f", Value: *f.F})
 	}
 	if f.NotID != "" {
-		d = append(d, bson.E{Key: "_id", Value: bson.D{{Key: "$ne", Value: f.NotID}}})
+		d = and(d, bson.D{{Key: "_id", Value: bson.D{{Key: "$ne", Value: f.NotID}}}})
 	}
 	return d
+}
+
+// and selects what every filter selects.
+func and(fs ...bson.D) bson.D { return bson.D{{Key: "$and", Value: fs}} }
+
+// order is q's order, and rest the filter of p's records past q.After in it (nil: all of them).
+func (q query) order(p docdb.Person) (order, rest bson.D) {
+	if q.Sort == 0 {
+		// Every id of the person lies between their prefix and its end. Saying so lets the database walk the ids in
+		// order, where it would else sort all of the person's records for each page, and stop at the last of them.
+		from := p.Prefix()
+		if q.After != nil {
+			from = q.After.ID
+		}
+		return bson.D{{Key: "_id", Value: 1}},
+			bson.D{{Key: "_id", Value: bson.D{{Key: "$gt", Value: from}, {Key: "$lt", Value: p.End()}}}}
+	}
+	order = bson.D{{Key: "n", Value: q.Sort}, {Key: "_id", Value: 1}}
+	if q.After == nil {
+		return order, nil
+	}
+	past := "$gt"
+	if q.Sort < 0 {
+		past = "$lt"
+	}
+	return order, bson.D{{Key: "$or", Value: []bson.D{
+		{{Key: "n", Value: bson.D{{Key: past, Value: q.After.N}}}},
+		{{Key: "n", Value: q.After.N}, {Key: "_id", Value: bson.D{{Key: "$gt", Value: q.After.ID}}}},
+	}}}
 }
 
 func wrap(what, coll string, err error) error {
@@ -105,11 +115,8 @@ func wrap(what, coll string, err error) error {
 }
 
 func (m *mongoBackend) get(ctx context.Context, coll, id string) (*record, error) {
-	raw, err := m.c(coll).FindOne(ctx, m.byID(id)).Raw()
-	if errors.Is(err, mongo.ErrNoDocuments) {
-		return nil, nil
-	}
-	if err != nil {
+	raw, err := m.db.FindOne(ctx, coll, m.person.ByID(id))
+	if err != nil || raw == nil {
 		return nil, wrap("reading", coll, err)
 	}
 	r, err := decodeRecord(raw)
@@ -132,75 +139,39 @@ func decodeRecord(raw bson.Raw) (record, error) {
 	return r, nil
 }
 
-// decodeAll decodes every document of a cursor, each validated first.
-func decodeAll(ctx context.Context, cur *mongo.Cursor) ([]record, error) {
-	defer func() { _ = cur.Close(context.WithoutCancel(ctx)) }()
-	var rs []record
-	for cur.Next(ctx) {
-		r, err := decodeRecord(cur.Current)
-		if err != nil {
-			return nil, err
-		}
-		rs = append(rs, r)
+func (m *mongoBackend) page(ctx context.Context, coll string, q query) (*docdb.Page[record], error) {
+	f := m.where(q.filter)
+	order, rest := q.order(m.person)
+	if rest != nil {
+		f = and(f, rest)
 	}
-	if err := cur.Err(); err != nil {
-		return nil, err
-	}
-	return rs, nil
-}
-
-func (m *mongoBackend) getMany(ctx context.Context, coll string, ids []string) ([]record, error) {
-	var out []record
-	for part := range slices.Chunk(ids, batch) {
-		filter := append(m.person(), bson.E{Key: "_id", Value: bson.D{{Key: "$in", Value: part}}})
-		cur, err := m.c(coll).Find(ctx, filter)
-		if err != nil {
-			return nil, wrap("reading", coll, err)
-		}
-		rs, err := decodeAll(ctx, cur)
-		if err != nil {
-			return nil, wrap("reading", coll, err)
-		}
-		out = append(out, rs...)
+	out := &docdb.Page[record]{}
+	var err error
+	out.More, err = m.db.Page(ctx, coll, f, order, q.Limit, func(raw bson.Raw) error {
+		r, err := decodeRecord(raw)
+		out.Records = append(out.Records, r)
+		return err
+	})
+	if err != nil {
+		return nil, wrap("reading", coll, err)
 	}
 	return out, nil
 }
 
-func (m *mongoBackend) find(ctx context.Context, coll string, q query) ([]record, error) {
-	opts := options.Find()
-	if q.sort != 0 {
-		opts.SetSort(bson.D{{Key: "n", Value: q.sort}, {Key: "_id", Value: 1}})
-	} else {
-		opts.SetSort(bson.D{{Key: "_id", Value: 1}})
-	}
-	if q.limit > 0 {
-		opts.SetLimit(int64(q.limit))
-	}
-	cur, err := m.c(coll).Find(ctx, m.where(q.filter), opts)
-	if err != nil {
-		return nil, wrap("reading", coll, err)
-	}
-	rs, err := decodeAll(ctx, cur)
-	if err != nil {
-		return nil, wrap("reading", coll, err)
-	}
-	return rs, nil
-}
-
 func (m *mongoBackend) count(ctx context.Context, coll string, f filter) (int64, error) {
-	n, err := m.c(coll).CountDocuments(ctx, m.where(f))
+	n, err := m.db.Count(ctx, coll, m.where(f))
 	return n, wrap("counting", coll, err)
 }
 
 func (m *mongoBackend) insert(ctx context.Context, coll string, r record) error {
-	_, err := m.c(coll).InsertOne(ctx, r)
-	if mongo.IsDuplicateKeyError(err) {
+	ok, err := m.db.Insert(ctx, coll, r)
+	if err == nil && !ok {
 		return errExists
 	}
 	return wrap("writing", coll, err)
 }
 
-// unset is a record without its id, for $setOnInsert (the id comes from the filter).
+// unset is a record without its id, for docdb.SetOnInsert (the id comes from the filter).
 func unset(r record) bson.D {
 	d := bson.D{{Key: "acc", Value: r.Acc}, {Key: "sub", Value: r.Sub}, {Key: "n", Value: r.N}, {Key: "f", Value: r.F},
 		{Key: "v", Value: r.V}}
@@ -214,65 +185,35 @@ func unset(r record) bson.D {
 }
 
 func (m *mongoBackend) write(ctx context.Context, coll string, ops []op) error {
-	if len(ops) == 0 {
-		return nil
-	}
-	models := make([]mongo.WriteModel, 0, len(ops))
+	ws := make([]docdb.Write, 0, len(ops))
 	for _, o := range ops {
-		switch o.kind {
-		case opPut:
-			models = append(models, mongo.NewReplaceOneModel().SetFilter(bson.D{{Key: "_id", Value: o.rec.ID}}).
-				SetReplacement(o.rec).SetUpsert(true))
+		switch o.Kind {
+		case opPut: // the id is the person's (server.claim); see docdb.ByIDAlone
+			ws = append(ws, docdb.Write{Kind: docdb.Replace, Filter: docdb.ByIDAlone(o.Rec.ID), Doc: o.Rec})
 		case opPutIfAbsent:
-			models = append(models, mongo.NewUpdateOneModel().SetFilter(bson.D{{Key: "_id", Value: o.rec.ID}}).
-				SetUpdate(bson.D{{Key: "$setOnInsert", Value: unset(o.rec)}}).SetUpsert(true))
+			ws = append(ws, docdb.Write{Kind: docdb.SetOnInsert, Filter: docdb.ByIDAlone(o.Rec.ID), Doc: unset(o.Rec)})
 		case opDelete:
-			models = append(models, mongo.NewDeleteOneModel().SetFilter(m.byID(o.id)))
+			ws = append(ws, docdb.Write{Kind: docdb.DeleteOne, Filter: m.person.ByID(o.ID)})
 		case opDeleteWhere:
-			models = append(models, mongo.NewDeleteManyModel().SetFilter(m.where(o.f)))
+			ws = append(ws, docdb.Write{Kind: docdb.DeleteMany, Filter: m.where(o.F)})
 		case opSetFlag:
-			models = append(models, mongo.NewUpdateManyModel().SetFilter(m.where(o.f)).
-				SetUpdate(bson.D{{Key: "$set", Value: bson.D{{Key: "f", Value: o.flag}}}}))
+			ws = append(ws, docdb.Write{Kind: docdb.UpdateFields, Filter: m.where(o.F),
+				Doc: bson.D{{Key: "f", Value: o.Flag}}})
 		}
 	}
-	_, err := m.c(coll).BulkWrite(ctx, models, options.BulkWrite().SetOrdered(true))
-	return wrap("writing", coll, err)
+	return wrap("writing", coll, m.db.Write(ctx, coll, ws))
 }
 
 func (m *mongoBackend) deleteWhere(ctx context.Context, coll string, f filter) (int64, error) {
-	res, err := m.c(coll).DeleteMany(ctx, m.where(f))
-	if err != nil {
-		return 0, wrap("deleting from", coll, err)
-	}
-	return res.DeletedCount, nil
+	n, err := m.db.Delete(ctx, coll, m.where(f))
+	return n, wrap("deleting from", coll, err)
 }
 
 func (m *mongoBackend) wipe(ctx context.Context) error {
 	for _, c := range collections {
-		if _, err := m.c(c.name).DeleteMany(ctx, m.person()); err != nil {
+		if _, err := m.db.Delete(ctx, c.name, m.person.Filter()); err != nil {
 			return wrap("wiping", c.name, err)
 		}
 	}
 	return nil
-}
-
-func (m *mongoBackend) raw(ctx context.Context) (map[string][][]byte, error) {
-	names, err := m.db.ListCollectionNames(ctx, bson.D{})
-	if err != nil {
-		return nil, fmt.Errorf("wastore: listing collections: %w", err)
-	}
-	out := map[string][][]byte{}
-	for _, n := range names {
-		cur, err := m.db.Collection(n).Find(ctx, bson.D{})
-		if err != nil {
-			return nil, wrap("reading", n, err)
-		}
-		for cur.Next(ctx) {
-			out[n] = append(out[n], append([]byte(nil), cur.Current...))
-		}
-		if err := cur.Close(ctx); err != nil {
-			return nil, wrap("reading", n, err)
-		}
-	}
-	return out, nil
 }

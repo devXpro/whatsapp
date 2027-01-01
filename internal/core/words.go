@@ -53,6 +53,12 @@ func unavailable() error {
 		"connecting or restarting). Try again in a minute."}
 }
 
+func full() error {
+	return &Error{Code: "full", Words: "WhatsApp cannot start for this person: the hub already runs as many WhatsApp " +
+		"accounts as it may. Tell the person to ask the hub's admin to raise \"Sessions at once\" for WhatsApp, and to " +
+		"try again then. Nothing is lost meanwhile."}
+}
+
 func internal() error {
 	return &Error{Code: "internal", Words: "Something went wrong on the hub; try again."}
 }
@@ -72,6 +78,8 @@ func (s *Service) refuse(ctx context.Context, a account.Account, err error) erro
 		return s.banned(ctx, a)
 	case errors.Is(err, account.ErrOutdated):
 		return outdated()
+	case errors.Is(err, account.ErrFull):
+		return full()
 	case errors.Is(err, account.ErrUnavailable), errors.Is(err, context.DeadlineExceeded):
 		return unavailable()
 	case errors.Is(err, account.ErrRateLimited):

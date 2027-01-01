@@ -17,9 +17,11 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/devXpro/family-hub/pkg/contract"
+	"github.com/devXpro/family-hub/pkg/contract/requests"
 
 	"github.com/devXpro/whatsapp/internal/account/fake"
 	"github.com/devXpro/whatsapp/internal/core"
+	"github.com/devXpro/whatsapp/internal/hubworker"
 	"github.com/devXpro/whatsapp/internal/server"
 )
 
@@ -42,7 +44,8 @@ func newHubRig(tb testing.TB) *hubRig {
 	mgr.Account(acc, "per_a").Connect(time.Now().Add(-48 * time.Hour))
 	svc, err := core.New(core.Config{Manager: mgr, Store: core.NewMemory(), Log: zap.NewNop(), Issuer: issuer})
 	require.NoError(tb, err)
-	return &hubRig{h: server.New(server.Config{Service: svc, Verifier: v, Log: zap.NewNop(), Version: "test"}), signer: signer}
+	return &hubRig{h: server.New(server.Config{Service: svc, Verifier: v, Log: zap.NewNop(), Version: "test",
+		Requests: requests.New(), Links: hubworker.NewLinks(), Release: func(string, string) {}}), signer: signer}
 }
 
 // token signs the identity of one request, as the hub does.

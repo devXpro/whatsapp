@@ -1,11 +1,16 @@
 package msgstore
 
 import (
+	"cmp"
 	"context"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/devXpro/whatsapp/internal/docdb"
+	"github.com/devXpro/whatsapp/internal/ipc"
 )
 
 // Memory is an in-memory backend with the Mongo backend's behaviour (sealed documents, expiry on read), for tests.
@@ -20,12 +25,18 @@ func NewMemoryBackend() *Memory { return &Memory{colls: map[string]map[string]do
 
 // NewMemory returns a person's store over a fresh in-memory database.
 func NewMemory(acc, sub string, key []byte, o Options) (*Store, error) {
-	return newStore(NewMemoryBackend(), acc, sub, key, o)
+	return NewMemoryBackend().Open(acc, sub, key, o)
 }
 
 // Open returns a person's store over this database.
 func (m *Memory) Open(acc, sub string, key []byte, o Options) (*Store, error) {
-	return newStore(m, acc, sub, key, o)
+	return newStore(memoryView{Memory: m, person: docdb.Person{Acc: acc, Sub: sub}}, acc, sub, key, o)
+}
+
+// Serve is the main process's side of OpenRemote for the person p (Valid) on this database.
+func (m *Memory) Serve(p docdb.Person, spend docdb.Spend, retention time.Duration) ipc.Handler {
+	return server{b: memoryView{Memory: m, person: p}, person: p, spend: spend,
+		retention: retention}.handle
 }
 
 // Raw answers a copy of every stored document's fields as bytes (id, acc, sub, chat and blob), for marker scans.
@@ -79,9 +90,19 @@ func (m *Memory) Rewrite(coll string, fn func(id string, blob []byte) []byte) {
 	}
 }
 
-func expired(d doc, now time.Time) bool { return d.ExpiresAt != nil && !d.ExpiresAt.After(now) }
+// memoryView is one person's view of a Memory.
+type memoryView struct {
+	*Memory
+	person docdb.Person
+}
 
-func (m *Memory) put(_ context.Context, coll string, d doc) error {
+var _ backend = memoryView{}
+
+func (m memoryView) mine(d doc) bool { return d.Acc == m.person.Acc && d.Sub == m.person.Sub }
+
+func expired(d doc, now int64) bool { return d.ExpiresAt != nil && d.ExpiresAt.UnixMilli() <= now }
+
+func (m memoryView) put(_ context.Context, coll string, d doc) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	c := m.colls[coll]
@@ -94,70 +115,61 @@ func (m *Memory) put(_ context.Context, coll string, d doc) error {
 	return nil
 }
 
-func (m *Memory) get(_ context.Context, coll, id string, now time.Time) (doc, error) {
+func (m memoryView) get(_ context.Context, coll, id string, now int64) (doc, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	d, ok := m.colls[coll][id]
-	if !ok || expired(d, now) {
+	if !ok || !m.mine(d) || expired(d, now) {
 		return doc{}, ErrNotFound
 	}
 	d.Blob = slices.Clone(d.Blob)
 	return d, nil
 }
 
-func (m *Memory) list(_ context.Context, coll string, q listQuery, fn func(doc) error) error {
-	m.mu.Lock()
-	var ds []doc
-	for _, d := range m.colls[coll] {
-		if d.Acc != q.acc || d.Sub != q.sub || expired(d, q.now) {
-			continue
-		}
-		if q.chat != "" && d.Chat != q.chat {
-			continue
-		}
-		if q.before != 0 && d.TS >= q.before {
-			continue
-		}
-		d.Blob = slices.Clone(d.Blob)
-		ds = append(ds, d)
-	}
-	m.mu.Unlock()
-	slices.SortFunc(ds, func(a, b doc) int {
-		if a.TS != b.TS {
-			if a.TS > b.TS {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(a.ID, b.ID)
-	})
-	if q.limit > 0 && len(ds) > q.limit {
-		ds = ds[:q.limit]
-	}
-	for _, d := range ds {
-		if err := fn(d); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (m *Memory) del(_ context.Context, coll, id string) error {
+func (m memoryView) page(_ context.Context, coll string, q listQuery) (*docdb.Page[doc], error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.colls[coll], id)
+	compare := func(a, b place) int {
+		if c := cmp.Compare(b.TS, a.TS); c != 0 { // the newest first
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
+	}
+	var all []doc
+	for _, d := range m.colls[coll] {
+		if m.mine(d) && !expired(d, q.Now) && (q.Chat == "" || d.Chat == q.Chat) && (q.Before == 0 || d.TS < q.Before) &&
+			(q.After == nil || compare(place{d.TS, d.ID}, *q.After) > 0) {
+			all = append(all, d)
+		}
+	}
+	slices.SortFunc(all, func(a, b doc) int { return compare(place{a.TS, a.ID}, place{b.TS, b.ID}) })
+	if n := docdb.PageLimit(q.Limit); len(all) > n {
+		all = all[:n]
+	}
+	out := &docdb.Page[doc]{}
+	for _, d := range all {
+		d.Blob = slices.Clone(d.Blob)
+		if !out.Add(d, len(d.Blob)) {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (m memoryView) del(_ context.Context, coll, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if d, ok := m.colls[coll][id]; ok && m.mine(d) {
+		delete(m.colls[coll], id)
+	}
 	return nil
 }
 
-func (m *Memory) wipe(_ context.Context, acc, sub string) error {
+func (m memoryView) wipe(context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, c := range m.colls {
-		for id, d := range c {
-			if d.Acc == acc && d.Sub == sub {
-				delete(c, id)
-			}
-		}
+		maps.DeleteFunc(c, func(_ string, d doc) bool { return m.mine(d) })
 	}
 	return nil
 }
