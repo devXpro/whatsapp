@@ -43,7 +43,7 @@ import (
 )
 
 // version is set at build time (-ldflags "-X main.version=…").
-var version = "1.2.1"
+var version = "1.2.2"
 
 const (
 	// defaultListen is http.port in hub-module.yaml.

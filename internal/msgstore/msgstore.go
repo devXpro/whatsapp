@@ -78,8 +78,8 @@ type Record struct {
 	Twin string `json:"tw,omitempty"`
 	// Twins are the other versions of this picture or video that are left out for it: the id of one by its kind.
 	Twins map[string]string `json:"tws,omitempty"`
-	// Asked is how far the person's phone was asked to send the message again: 1 for the history around it, 2 for the
-	// message itself too. It is not asked twice in one way.
+	// Asked is the last way the person's phone was asked to send the message again (internal/worker, askedAround and
+	// the others). It is not asked twice in one way.
 	Asked int `json:"ask,omitempty"`
 }
 
@@ -159,6 +159,9 @@ func cleanText(s string, n int, lines bool) string {
 	}
 	return s
 }
+
+// CleanName answers a name as the store keeps one: on one line, without control characters and within MaxName.
+func CleanName(s string) string { return cleanText(s, MaxName, false) }
 
 // Clean answers r as the store keeps it: texts and names without control characters and within MaxText and
 // MaxName. PutMessage cleans every record itself; callers that keep a copy (a search index) use this.

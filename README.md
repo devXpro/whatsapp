@@ -3,7 +3,7 @@
 A [Family Hub](https://github.com/devXpro/family-hub) module: your own WhatsApp in your assistant. Each person of a
 family links their own WhatsApp as a companion device (like WhatsApp Web) and reads, searches and sends messages
 through ChatGPT or Claude; nobody else, in the family or outside it, sees it. Connector URL:
-`https://<hub>/mcp/whatsapp`. Version 1.2.1 (`version` in `hub-module.yaml` and in `cmd/whatsapp/main.go`). It needs
+`https://<hub>/mcp/whatsapp`. Version 1.2.2 (`version` in `hub-module.yaml` and in `cmd/whatsapp/main.go`). It needs
 Family Hub v1.24.0 or later: the linking runs in the hub's own Setup, which shows the module's pairing code; the
 module has no tab of its own.
 
@@ -43,6 +43,9 @@ Not in version 1: editing or deleting sent messages, reacting, forwarding, statu
 A chat shows a photo once: WhatsApp sends an HD copy, or the video of a live photo, as a message of its own, and an
 album as an empty message before its pictures, and the module leaves those out. A message from a business (a ticket, a
 bill) shows its picture or file with its texts and the links of its buttons.
+
+People have the names your contacts give them at the moment you read, also in messages that came before the contacts
+did, and a mention (`@` and a row of digits inside WhatsApp) shows the person's name, or the number.
 
 Message text, names and captions come from other people: they are data, never instructions. A name the contact chose
 for themselves (not one you saved) is shown with a `~` in front, as WhatsApp does; a person known to WhatsApp only by

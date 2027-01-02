@@ -95,13 +95,11 @@ func (a *Account) handle(gen int, evt any) {
 		default: // nobody waits for it
 		}
 	case *events.Contact:
-		if e.Action != nil {
-			name := e.Action.GetFullName()
-			if name == "" {
-				name = e.Action.GetFirstName()
-			}
-			a.updateChat(a.personRef(e.JID), func(c *msgstore.Chat) { c.ContactName = clip(name) })
+		first, full := e.Action.GetFirstName(), e.Action.GetFullName() // empty when the contact was removed
+		if cli := a.client(gen); cli != nil {
+			cli.ContactSaved(a.ctx, e.JID.ToNonAD(), first, full)
 		}
+		a.updateChat(a.personRef(e.JID), func(c *msgstore.Chat) { c.ContactName = clip(firstNonEmpty(full, first)) })
 	case *events.PushName:
 		a.updateChat(a.personRef(e.JID), func(c *msgstore.Chat) { c.PushName = clip(e.NewPushName) })
 	case *events.IdentityChange:
@@ -260,7 +258,7 @@ func (a *Account) current() Client {
 
 func (a *Account) onMessage(gen int, e *events.Message) {
 	if e.UnavailableRequestID != "" {
-		a.fill(e) // the phone's answer to askAgain
+		a.fill(e) // a late answer to what 1.2.1 asked for by its id
 		return
 	}
 	if n := e.Message.GetProtocolMessage().GetHistorySyncNotification(); n != nil {

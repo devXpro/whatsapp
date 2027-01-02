@@ -48,14 +48,13 @@ func sendable(c msgstore.Chat) bool {
 
 // newest answers a chat's newest stored message, nil when none is left: a chat whose messages all expired has no
 // history any more, whatever its record says.
-func (a *Account) newest(ctx context.Context, c *msgstore.Chat) *account.Message {
+func (a *Account) newest(ctx context.Context, c *msgstore.Chat) *msgstore.Record {
 	rs, err := a.d.Messages.Messages(ctx, c.JID, time.Time{}, 1)
 	if err != nil || len(rs) == 0 {
 		c.HasHistory = false
 		return nil
 	}
-	m := rs[0].Msg
-	return &m
+	return &rs[0]
 }
 
 // linked tells whether a number is linked now: after the phone unlinked the device the chats stay readable, but
@@ -66,8 +65,13 @@ func (a *Account) linked() bool {
 	return a.st.State != account.StateLoggedOut
 }
 
-func (a *Account) toChat(ctx context.Context, c msgstore.Chat) account.Chat {
-	last := a.newest(ctx, &c)
+// toChat answers c, named already, with its newest message.
+func (a *Account) toChat(ctx context.Context, p *people, c msgstore.Chat) account.Chat {
+	var last *account.Message
+	if r := a.newest(ctx, &c); r != nil {
+		m := p.message(*r)
+		last = &m
+	}
 	return account.Chat{Ref: c.JID, Kind: c.Kind, Name: c.Name(), Phone: c.Phone, Unread: c.Unread, LastAt: c.LastAt,
 		Last: last, Member: c.Member, HasHistory: c.HasHistory, Sendable: sendable(c) && a.linked(), Muted: c.Muted,
 		Archived: c.Archived, IdentityChanged: c.IdentityChanged}
@@ -84,15 +88,17 @@ func (a *Account) Chats(ctx context.Context, f account.ChatFilter) ([]account.Ch
 	}
 	name := strings.ToLower(strings.TrimSpace(f.Name))
 	out := []account.Chat{}
+	p := a.people()
 	for _, c := range cs {
 		if (f.UnreadOnly && c.Unread == 0) || (f.Kind != "" && c.Kind != f.Kind) {
 			continue
 		}
+		c = p.chat(c)
 		if name != "" && !strings.Contains(strings.ToLower(c.Name()), name) &&
 			!strings.Contains(strings.ToLower(c.Phone), name) {
 			continue
 		}
-		out = append(out, a.toChat(ctx, c))
+		out = append(out, a.toChat(ctx, p, c))
 		if f.Limit > 0 && len(out) >= f.Limit {
 			break
 		}
@@ -109,7 +115,8 @@ func (a *Account) Chat(ctx context.Context, ref string) (account.Chat, error) {
 	if err != nil {
 		return account.Chat{}, storeErr(err)
 	}
-	return a.toChat(ctx, c), nil
+	p := a.people()
+	return a.toChat(ctx, p, p.chat(c)), nil
 }
 
 // Messages implements account.Account. It never marks anything read.
@@ -130,8 +137,9 @@ func (a *Account) Messages(ctx context.Context, q account.MessagesQuery) ([]acco
 		return nil, storeErr(err)
 	}
 	out := make([]account.Message, 0, len(rs))
+	p := a.people()
 	for _, r := range rs {
-		out = append(out, r.Msg)
+		out = append(out, p.message(r))
 	}
 	return out, nil
 }
@@ -154,12 +162,13 @@ func (a *Account) Search(ctx context.Context, q account.SearchQuery) ([]account.
 		return nil, storeErr(err)
 	}
 	out := make([]account.Message, 0, len(es))
+	p := a.people()
 	for _, e := range es {
 		r, err := a.d.Messages.GetMessage(ctx, e.chat, e.id)
 		if err != nil {
 			continue
 		}
-		out = append(out, r.Msg)
+		out = append(out, p.message(r))
 	}
 	return out, nil
 }

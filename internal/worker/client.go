@@ -64,16 +64,17 @@ type Client interface {
 	Own() (pn, lid types.JID)
 	// Contact answers a contact's names from the device store.
 	Contact(ctx context.Context, jid types.JID) (types.ContactInfo, bool)
+	// ContactSaved keeps the names the person saved a contact with (empty: removed it) under the contact's other address
+	// too: the library keeps them only under the one the phone named.
+	ContactSaved(ctx context.Context, jid types.JID, first, full string)
 	// PNForLID maps a LID to its phone JID when known.
 	PNForLID(ctx context.Context, lid types.JID) (types.JID, bool)
 	// LIDForPN maps a phone JID to its LID when known.
 	LIDForPN(ctx context.Context, pn types.JID) (types.JID, bool)
-	// RequestHistory asks the person's own phone for the count messages of a chat before the given one. The answer, if
-	// any, is a history blob of the type ON_DEMAND. Nobody but the phone sees it.
-	RequestHistory(ctx context.Context, before *types.MessageInfo, count int) error
-	// RequestMessage asks the person's own phone to send one message again; sender is empty for the person's own. The
-	// answer, if any, is a message event with UnavailableRequestID set. Nobody but the phone sees it.
-	RequestMessage(ctx context.Context, chat, sender types.JID, id types.MessageID) error
+	// RequestHistory asks the person's own phone for the count messages of a chat before the given one, or for the newest
+	// ones when before has no id; initial picks the protocol's own mode for that. The answer, if any, is a history blob of
+	// the type ON_DEMAND. Nobody but the phone sees it.
+	RequestHistory(ctx context.Context, before *types.MessageInfo, count int, initial bool) error
 	// RequestUpload asks the person's own phone to upload the file of a message again. The answer, if any, is an
 	// events.MediaRetry. Nobody but the phone sees it.
 	RequestUpload(ctx context.Context, m *types.MessageInfo, mediaKey []byte) error
@@ -211,6 +212,15 @@ func (c *waClient) Contact(ctx context.Context, jid types.JID) (types.ContactInf
 	}
 	return ci, true
 }
+func (c *waClient) ContactSaved(ctx context.Context, jid types.JID, first, full string) {
+	st := c.cli.Store
+	if st == nil || st.Contacts == nil {
+		return
+	}
+	if other, err := st.GetAltJID(ctx, jid); err == nil && !other.IsEmpty() {
+		_ = st.Contacts.PutContactName(ctx, other, first, full) // in the library's order (appstate.go:309)
+	}
+}
 func (c *waClient) PNForLID(ctx context.Context, lid types.JID) (types.JID, bool) {
 	st := c.cli.Store
 	if st == nil || st.LIDs == nil {
@@ -234,13 +244,24 @@ func (c *waClient) LIDForPN(ctx context.Context, pn types.JID) (types.JID, bool)
 	}
 	return lid, true
 }
-func (c *waClient) RequestHistory(ctx context.Context, before *types.MessageInfo, count int) error {
-	_, err := c.cli.SendPeerMessage(ctx, c.cli.BuildHistorySyncRequest(before, count))
+func (c *waClient) RequestHistory(ctx context.Context, before *types.MessageInfo, count int, initial bool) error {
+	_, err := c.cli.SendPeerMessage(ctx, c.historyRequest(before, count, initial))
 	return err
 }
-func (c *waClient) RequestMessage(ctx context.Context, chat, sender types.JID, id types.MessageID) error {
-	_, err := c.cli.SendPeerMessage(ctx, c.cli.BuildUnavailableMessageRequest(chat, sender, id))
-	return err
+
+// historyRequest is the library's request for the messages before one. Without one it has no anchor, as WhatsApp Web asks
+// for a chat it holds nothing of (WAWebSendNonMessageDataRequest).
+func (c *waClient) historyRequest(before *types.MessageInfo, count int, initial bool) *waE2E.Message {
+	m := c.cli.BuildHistorySyncRequest(before, count)
+	if before.ID == "" {
+		r := m.GetProtocolMessage().GetPeerDataOperationRequestMessage().GetHistorySyncOnDemandRequest()
+		r.OldestMsgID, r.OldestMsgFromMe, r.OldestMsgTimestampMS = nil, nil, nil
+		r.SupportInlineResponse = proto.Bool(true)
+		if initial {
+			r.Mode = waE2E.PeerDataOperationRequestMessage_HistorySyncOnDemandRequest_INITIAL_REVERSE_HISTORY.Enum()
+		}
+	}
+	return m
 }
 func (c *waClient) RequestUpload(ctx context.Context, m *types.MessageInfo, mediaKey []byte) error {
 	return c.cli.SendMediaRetryReceipt(ctx, m, mediaKey)

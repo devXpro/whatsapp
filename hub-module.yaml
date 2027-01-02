@@ -7,7 +7,7 @@ name: WhatsApp
 description: >-
   Your own WhatsApp in your assistant: read your chats, search them, open photos and files, and send what you said
   yes to. Each person sees only their own.
-version: "1.2.1"
+version: "1.2.2"
 http:
   port: 8080
   health: /healthz

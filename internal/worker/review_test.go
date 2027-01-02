@@ -277,7 +277,7 @@ func TestPushNamesAreMarked(t *testing.T) {
 	}
 	f.emit(&events.Contact{JID: lid, Action: nil})
 	f.emit(evt(alice, alice, "A1", false, now, text("hi")))
-	if c, _ := h.a.Chat(ctx, alice.String()); c.Name != "~Push" {
+	if c, _ := h.a.Chat(ctx, alice.String()); c.Name != "~Mama" { // as the contacts have it
 		t.Errorf("push-named chat: %+v", c)
 	}
 }

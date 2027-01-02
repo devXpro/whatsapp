@@ -35,15 +35,11 @@ type sentCall struct {
 
 type pageAsk struct {
 	chat   types.JID
-	before string
+	before string // "" for the newest messages
 	fromMe bool
 	at     time.Time
 	count  int
-}
-
-type messageAsk struct {
-	chat, sender types.JID
-	id           string
+	mode   bool
 }
 
 type markCall struct {
@@ -95,10 +91,10 @@ type fakeClient struct {
 
 	panicOnPN any // PNForLID panics with this value when set
 
-	pages  []pageAsk    // RequestHistory calls
-	asks   []messageAsk // RequestMessage calls
-	askErr error        // of every request to the phone
-	idErr  error        // of RequestMessage
+	pages     []pageAsk // RequestHistory calls
+	askErr    error     // of every request to the phone
+	newestErr error     // of one for the newest messages
+	failAfter int       // after so many requests the next fails; 0: none
 
 	uploadAsks []types.MessageInfo     // RequestUpload calls
 	onUpload   func(types.MessageInfo) // the phone's answer to one
@@ -274,6 +270,21 @@ func (f *fakeClient) Contact(_ context.Context, j types.JID) (types.ContactInfo,
 	return ci, ok
 }
 
+func (f *fakeClient) ContactSaved(ctx context.Context, j types.JID, first, full string) {
+	other, ok := f.LIDForPN(ctx, j)
+	if j.Server == types.HiddenUserServer {
+		other, ok = f.PNForLID(ctx, j)
+	}
+	if !ok {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ci := f.contacts[other]
+	ci.Found, ci.FirstName, ci.FullName = true, first, full
+	f.contacts[other] = ci
+}
+
 func (f *fakeClient) PNForLID(_ context.Context, l types.JID) (types.JID, bool) {
 	f.mu.Lock()
 	p := f.panicOnPN
@@ -296,19 +307,18 @@ func (f *fakeClient) LIDForPN(_ context.Context, pn types.JID) (types.JID, bool)
 	return types.EmptyJID, false
 }
 
-func (f *fakeClient) RequestHistory(_ context.Context, before *types.MessageInfo, count int) error {
+func (f *fakeClient) RequestHistory(_ context.Context, before *types.MessageInfo, count int, mode bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.pages = append(f.pages, pageAsk{chat: before.Chat, before: before.ID, fromMe: before.IsFromMe, at: before.Timestamp,
-		count: count})
+		count: count, mode: mode})
+	if f.failAfter > 0 && len(f.pages) > f.failAfter {
+		return errBoom
+	}
+	if before.ID == "" && f.newestErr != nil {
+		return f.newestErr
+	}
 	return f.askErr
-}
-
-func (f *fakeClient) RequestMessage(_ context.Context, chat, sender types.JID, id types.MessageID) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.asks = append(f.asks, messageAsk{chat: chat, sender: sender, id: id})
-	return errors.Join(f.askErr, f.idErr)
 }
 
 func (f *fakeClient) RequestUpload(_ context.Context, m *types.MessageInfo, _ []byte) error {
