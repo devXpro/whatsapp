@@ -7,7 +7,7 @@ name: WhatsApp
 description: >-
   Your own WhatsApp in your assistant: read your chats, search them, open photos and files, and send what you said
   yes to. Each person sees only their own.
-version: "1.2.2"
+version: "1.2.3"
 http:
   port: 8080
   health: /healthz
@@ -54,13 +54,13 @@ setup_steps:
   - id: phone
     note:
       en: >-
-        WhatsApp may restrict accounts of unofficial apps. Your messages are kept here for 180 days, encrypted, for
+        WhatsApp may restrict accounts of unofficial apps. Your messages are kept here for 365 days, encrypted, for
         you only.
       ru: >-
-        WhatsApp может ограничить аккаунты неофициальных приложений. Сообщения хранятся здесь 180 дней,
+        WhatsApp может ограничить аккаунты неофициальных приложений. Сообщения хранятся здесь 365 дней,
         зашифрованными, и видны только вам.
       uk: >-
-        WhatsApp може обмежити облікові записи неофіційних застосунків. Повідомлення зберігаються тут 180 днів
+        WhatsApp може обмежити облікові записи неофіційних застосунків. Повідомлення зберігаються тут 365 днів
         зашифрованими, і бачите їх лише ви.
   - id: code
     note:

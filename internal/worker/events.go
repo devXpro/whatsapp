@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -146,7 +147,7 @@ func (a *Account) onConnected(gen int) {
 	cli := a.cli
 	a.mu.Unlock()
 	go a.refreshGroups(gen, cli)
-	go a.askAgain(gen, cli)
+	go a.askPhone(gen, cli)
 }
 
 func (a *Account) onDisconnected(gen int) {
@@ -269,7 +270,7 @@ func (a *Account) onMessage(gen int, e *events.Message) {
 		if cli == nil {
 			return
 		}
-		if n.GetSyncType() != waE2E.HistorySyncType_ON_DEMAND { // that is an answer to askAgain
+		if n.GetSyncType() != waE2E.HistorySyncType_ON_DEMAND { // that is an answer to askPhone
 			a.mu.Lock()
 			a.syncingLocked()
 			a.mu.Unlock()
@@ -474,7 +475,8 @@ func (a *Account) storeEvent(e *events.Message, live bool) {
 			c.Unread++
 		}
 	}
-	if c.Kind == account.KindPerson && !r.Msg.FromMe && e.Info.PushName != "" && e.Info.PushName != "-" {
+	if c.Kind == account.KindPerson && !r.Msg.FromMe && e.Info.PushName != "" && e.Info.PushName != "-" &&
+		(live || c.PushName == "" || !r.Msg.Time.Before(c.LastAt)) { // an older message of the history has the name of then
 		c.PushName = clip(e.Info.PushName)
 	}
 	a.putChatLocked(c)
@@ -483,7 +485,8 @@ func (a *Account) storeEvent(e *events.Message, live bool) {
 const (
 	twinWindow = 10 * time.Minute // how long before its twin an original is looked for: the HD copy takes its time to upload
 	twinScan   = 200              // in at most so many messages
-	unnamed    = "?"              // msgstore.Record.Twin of a twin that does not name its original
+	maxPaged   = 10_000           // Account.paged
+	unnamed    = "?"              // before its kind: msgstore.Record.Twin of a twin that does not name its original
 )
 
 // shown tells whether the picture or video that the twin e is another version of is stored: the message it names or,
@@ -520,6 +523,71 @@ func (a *Account) shown(chat string, cv converted, e *events.Message) bool {
 		return true
 	}
 	return false
+}
+
+// original is a picture or video that a page of older history brought.
+type original struct {
+	info   types.MessageInfo
+	paired bool // it says that another version of it follows
+}
+
+// claim is shown the other way round, for an original that came after its twins: those shown in its place go, one of a
+// kind. So does a lost message right after it when it says that a twin follows. A twin that does not name its original and
+// was shown before the pages came goes only for an original that says so: its own may be gone from the phone.
+func (a *Account) claim(chat string, o original) {
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+	r, err := a.d.Messages.GetMessage(a.ctx, chat, o.info.ID)
+	if err != nil || r.Twin != "" {
+		return
+	}
+	rs, err := a.d.Messages.Messages(a.ctx, chat, r.Msg.Time.Add(twinWindow+time.Second), twinScan)
+	if err != nil {
+		return
+	}
+	var gone []msgstore.Record
+	next := false                           // the message before this one is r
+	for _, w := range slices.Backward(rs) { // twins follow in the order of their originals
+		after := next
+		next = w.Msg.ID == r.Msg.ID
+		if next || w.Msg.Time.Before(r.Msg.Time) || !a.sentBy(w, o.info.MessageSource) {
+			continue
+		}
+		kind, free := strings.CutPrefix(w.Twin, unnamed)
+		switch {
+		case lost(w):
+			if !after || !o.paired || len(r.Twins) > 0 {
+				continue
+			}
+		case !free:
+			if w.Twin != r.Msg.ID { // it is no twin, or another's
+				continue
+			}
+		case !o.paired && !a.paged[ikey(chat, w.Msg.ID)]:
+			continue
+		default:
+			if kind == "" && len(r.Twins) == 0 { // of a version that did not note it
+				kind = string(w.Msg.Kind)
+			}
+			if kind == "" || r.Twins[kind] != "" || (w.Msg.Kind == r.Msg.Kind && !alike(w.Msg.Media, r.Msg.Media)) {
+				continue
+			}
+			if r.Twins == nil {
+				r.Twins = map[string]string{}
+			}
+			r.Twins[kind] = w.Msg.ID
+		}
+		gone = append(gone, w)
+	}
+	if len(gone) == 0 || a.d.Messages.PutMessage(a.ctx, r) != nil {
+		return
+	}
+	for _, w := range gone {
+		if a.d.Messages.DeleteMessage(a.ctx, chat, w.Msg.ID) == nil {
+			w.Msg.Deleted = true // for the search index
+			a.idx.put(msgstore.Clean(w))
+		}
+	}
 }
 
 // alike tells whether two pictures may be versions of one: WhatsApp scales them and keeps their proportions. A size
@@ -570,7 +638,7 @@ func (a *Account) record(e *events.Message, chat string, cv converted) msgstore.
 	}
 	r := msgstore.Record{Msg: m, Keys: c.keys}
 	if cv.twin != "" {
-		r.Twin = firstNonEmpty(cv.target, unnamed)
+		r.Twin = firstNonEmpty(cv.target, unnamed+cv.twin)
 	}
 	if m.Kind == account.MsgOther {
 		r.Msg.RawType, r.Raw = rawOf(e)

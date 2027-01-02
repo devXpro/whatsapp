@@ -155,6 +155,33 @@ func TestSearch(t *testing.T) {
 	refused(t, err, "not_found")
 }
 
+// Where a chat's stored messages begin, the answer says where the older ones are, and nothing when there are none.
+func TestReadSaysWhereOlderMessagesAre(t *testing.T) {
+	w := newWorld(t)
+	a := w.account()
+	w.family(a)
+	for older, want := range map[account.Older]string{
+		account.OlderNone:    "",
+		account.OlderComing:  `"older":"not here yet: they are being fetched from the person's phone`,
+		account.OlderOnPhone: `"older":"not here: if there are any, they are only in WhatsApp on the person's phone"`,
+	} {
+		a.AddChat(account.Chat{Ref: alice, Kind: account.KindPerson, Name: "Alice", Older: older})
+		out, err := w.svc.Read(w.ctx(), w.c, alice, "", 0)
+		require.NoError(t, err)
+		head, items := lines(t, out)
+		require.Len(t, items, 2)
+		if want == "" {
+			assert.NotContains(t, head, `"older"`)
+		} else {
+			assert.Contains(t, head, want)
+		}
+		out, err = w.svc.Read(w.ctx(), w.c, alice, "", 1) // there are more here
+		require.NoError(t, err)
+		head, _ = lines(t, out)
+		assert.Contains(t, head, `"older":"whatsapp_read with before=`)
+	}
+}
+
 func TestMarkRead(t *testing.T) {
 	w := newWorld(t)
 	a := w.account()

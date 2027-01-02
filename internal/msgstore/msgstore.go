@@ -74,12 +74,13 @@ type Record struct {
 	// worker, and absent from records of versions before 1.2.1.
 	Raw []byte `json:"raw,omitempty"`
 	// Twin is set on another version of a picture or video (its HD copy) that is shown because the original is not
-	// stored: the original's id, or "?" when the message did not name it.
+	// stored: the original's id or, when the message did not name it, "?" and the kind of the version ("?" alone in
+	// versions before 1.2.3).
 	Twin string `json:"tw,omitempty"`
 	// Twins are the other versions of this picture or video that are left out for it: the id of one by its kind.
 	Twins map[string]string `json:"tws,omitempty"`
 	// Asked is the last way the person's phone was asked to send the message again (internal/worker, askedAround and
-	// the others). It is not asked twice in one way.
+	// askedNewest). It is not asked twice in one way.
 	Asked int `json:"ask,omitempty"`
 }
 
@@ -103,6 +104,12 @@ type Chat struct {
 	IdentityChanged time.Time `json:"ic,omitzero"`
 	// LastAt is the newest activity; it is also kept plain for sorting.
 	LastAt time.Time `json:"la,omitzero"`
+	// Since is the time from which every message the phone has is stored; zero while that is not known.
+	Since time.Time `json:"si,omitzero"`
+	// Silent is how many requests for the messages before the stored ones in a row the phone left without an answer.
+	Silent int `json:"sl,omitempty"`
+	// Link is when the device was linked (Unix milliseconds) whose phone Since and Silent are about.
+	Link int64 `json:"lk,omitempty"`
 }
 
 // PushMark prefixes a name the contact chose (a push or business name), as WhatsApp shows it ("~Mama"), so it never

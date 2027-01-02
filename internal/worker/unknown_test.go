@@ -11,7 +11,6 @@ import (
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
-	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"go.uber.org/zap/zapcore"
@@ -21,7 +20,6 @@ import (
 	"github.com/devXpro/whatsapp/internal/account"
 	"github.com/devXpro/whatsapp/internal/logx"
 	"github.com/devXpro/whatsapp/internal/msgstore"
-	"github.com/devXpro/whatsapp/internal/netguard"
 )
 
 // written stands for anything a sender writes: it must not get into an outline.
@@ -169,7 +167,10 @@ func (h *harness) stored(chat, sender types.JID, id string, at time.Time, kind a
 	}
 }
 
-func askFast(d *Deps) { d.Limits.AskWait, d.Limits.AskPace = 20*time.Millisecond, time.Microsecond }
+// askFast asks the phone soon and fast, and gives it time enough to answer.
+func askFast(d *Deps) {
+	d.Limits.AskWait, d.Limits.AskPace, d.Limits.AskAnswer = 20*time.Millisecond, time.Microsecond, 5*time.Second
+}
 
 // asked answers the requests for history so far.
 func (f *fakeClient) asked() []pageAsk {
@@ -179,9 +180,9 @@ func (f *fakeClient) asked() []pageAsk {
 }
 
 // online lets the worker find a phone to ask.
-func (f *fakeClient) online(err error) {
+func (f *fakeClient) online() {
 	f.mu.Lock()
-	f.loggedIn, f.newestErr = true, err
+	f.loggedIn = true
 	f.mu.Unlock()
 	f.emit(&events.Connected{})
 }
@@ -193,63 +194,57 @@ func answer(t *testing.T, chat types.JID, msgs ...*waHistorySync.HistorySyncMsg)
 			Conversations: []*waHistorySync.Conversation{{ID: proto.String(chat.String()), Messages: msgs}}})})
 }
 
-// The messages an earlier version could not show are asked of the phone, each once in a way: the history before a later
-// message, then the newest of the chat, then the same in its own mode. The answers fill those messages and change nothing
-// else.
+// The messages an earlier version could not show are asked of the phone once, by the history before a later message, also
+// when that version asked for them in a way of its own. The answers fill them, add what is missing and change nothing else.
 func TestLostMessagesAreAskedOnce(t *testing.T) {
-	// Time enough for an answer before what is left is asked for in the next way.
-	h := newHarness(t, true, askFast, func(d *Deps) { d.Limits.AskWait = 300 * time.Millisecond })
+	h := newHarness(t, true, askFast)
 	f := h.fake()
+	phone := h.withPhone()
 	ctx := context.Background()
 	now := time.Now().Add(-time.Hour).Truncate(time.Second)
-	lidAlice := types.NewJID("333333333333333", types.HiddenUserServer)
 	lidBob := types.NewJID("222222222222222", types.HiddenUserServer)
 	f.mu.Lock()
-	f.lids[lidAlice], f.lids[lidBob] = alice, bob
+	f.lids[lidOfAlice], f.lids[lidBob] = alice, bob
 	f.mu.Unlock()
-	for _, c := range []msgstore.Chat{
-		{JID: group.String(), Kind: account.KindGroup, GroupName: "Class", Unread: 7, Muted: true, Archived: true, Member: true, HasHistory: true, LastAt: now},
-		{JID: alice.String(), Kind: account.KindPerson, HasHistory: true, LastAt: now},
-	} {
-		if err := h.ms.PutChat(ctx, c); err != nil {
-			t.Fatal(err)
-		}
-	}
+	h.chat(msgstore.Chat{JID: group.String(), GroupName: "Class", Unread: 7, Muted: true, Archived: true, Member: true, HasHistory: true, LastAt: now})
+	h.chat(msgstore.Chat{JID: alice.String(), HasHistory: true, LastAt: now})
 	// The group: a text, then a picture and a lost message in one second, then a text, which the lost one is asked before.
 	h.stored(group, bob, "G1", now, account.MsgText)
 	h.stored(group, bob, "G2", now.Add(time.Second), account.MsgImage)
 	h.stored(group, bob, "G3", now.Add(time.Second), account.MsgOther)
 	h.stored(group, ownPN, "G4", now.Add(2*time.Second), account.MsgText)
-	// Alice: both lost; the newest has no later message to ask before.
+	phone.chats[group] = []*waHistorySync.HistorySyncMsg{
+		webMsg(group, "G0", false, now.Add(-time.Second), lidBob.String(), text("never stored")),
+		webMsg(group, "G1", false, now, lidBob.String(), text("other words")),
+		webMsg(group, "G2", false, now.Add(time.Second), lidBob.String(), text("no picture")),
+		webMsg(group, "G3", false, now.Add(time.Second), lidBob.String(), invite()),
+		webMsg(group, "G4", true, now.Add(2*time.Second), "", text("other words")),
+	}
+	// Alice: both are lost; the newest has no later message to ask before. 1.2.1 and 1.2.2 asked for them in vain.
 	h.stored(alice, alice, "A1", now, account.MsgOther)
 	h.stored(alice, alice, "A2", now.Add(time.Second), account.MsgOther)
-
-	f.online(nil)
-	eventually(t, func() bool { return len(f.asked()) == 3 })
-	pages := f.asked()
-	slices.SortStableFunc(pages, func(x, y pageAsk) int { return strings.Compare(y.before, x.before) })
-	for i, want := range []pageAsk{
-		{chat: group, before: "G4", fromMe: true, at: now.Add(2 * time.Second), count: historyPage},
-		{chat: lidAlice, before: "A2", at: now.Add(time.Second), count: historyPage},
-		{chat: alice, before: "A2", at: now.Add(time.Second), count: historyPage},
-	} {
-		if got := pages[i]; got.chat != want.chat || got.before != want.before || got.fromMe != want.fromMe ||
-			!got.at.Equal(want.at) || got.count != want.count || got.mode {
-			t.Errorf("page %d: %+v, want %+v", i, got, want)
-		}
+	for id, way := range map[string]int{"A1": 2, "A2": 4} {
+		h.a.updateMessage(alice.String(), id, func(r *msgstore.Record) bool { r.Asked = way; return true })
 	}
+	phone.chats[lidOfAlice] = []*waHistorySync.HistorySyncMsg{
+		webMsg(lidOfAlice, "A1", false, now, "", text("hi")), webMsg(lidOfAlice, "A2", false, now.Add(time.Second), "", qrTicket("/v/qr"))}
 
-	// The phone answers for the group, with more than was asked for: an own message, one that is not stored here.
-	f.emit(answer(t, group,
-		webMsg(group, "G4", true, now, "", text("other words")),
-		webMsg(group, "G3", false, now.Add(time.Minute), lidBob.String(), invite()),
-		webMsg(group, "G1", false, now, lidBob.String(), text("other words")),
-		webMsg(group, "G0", false, now, lidBob.String(), text("never stored"))))
-	eventually(t, func() bool { r, err := h.ms.GetMessage(ctx, group.String(), "G3"); return err == nil && !lost(r) })
-	g3, _ := h.ms.GetMessage(ctx, group.String(), "G3")
-	if g3.Msg.RawType != "groupInviteMessage" || len(g3.Raw) == 0 || g3.Msg.From != "As stored" ||
+	f.online()
+	h.through()
+	asked := about(f.asked())
+	slices.Sort(asked[:2]) // the chats with lost messages come first, in no order
+	if want := []string{group.User + " G4", lidOfAlice.User + " A2"}; !slices.Equal(asked[:2], want) {
+		t.Errorf("asked: %q", asked)
+	}
+	if got := f.asked(); !slices.ContainsFunc(got, func(x pageAsk) bool {
+		return x.before == "G4" && x.fromMe && x.at.Equal(now.Add(2*time.Second)) && x.count == historyPage
+	}) {
+		t.Errorf("asked: %+v", got)
+	}
+	g3, err := h.ms.GetMessage(ctx, group.String(), "G3")
+	if err != nil || g3.Msg.RawType != "groupInviteMessage" || len(g3.Raw) == 0 || g3.Msg.From != "As stored" ||
 		!g3.Msg.Time.Equal(now.Add(time.Second)) || g3.SenderJID != bob.String() {
-		t.Errorf("the lost message: %+v", g3)
+		t.Errorf("the lost message: %+v %v", g3, err)
 	}
 	for id, me := range map[string]bool{"G1": false, "G4": true} {
 		r, err := h.ms.GetMessage(ctx, group.String(), id)
@@ -257,126 +252,73 @@ func TestLostMessagesAreAskedOnce(t *testing.T) {
 			t.Errorf("%s changed: %+v %v", id, r.Msg, err)
 		}
 	}
-	if _, err := h.ms.GetMessage(ctx, group.String(), "G0"); err == nil {
-		t.Error("a message that was not stored came with the page")
+	if r, _ := h.ms.GetMessage(ctx, group.String(), "G2"); r.Msg.Kind != account.MsgImage || r.Msg.Text != "" {
+		t.Errorf("G2 changed: %+v", r.Msg)
 	}
-	if c, _ := h.ms.GetChat(ctx, group.String()); c.Unread != 7 || !c.Muted || !c.Archived || !c.LastAt.Equal(now) {
+	if r, err := h.ms.GetMessage(ctx, group.String(), "G0"); err != nil || r.Msg.Text != "never stored" {
+		t.Errorf("a missing message did not come: %+v %v", r.Msg, err)
+	}
+	if c, _ := h.ms.GetChat(ctx, group.String()); c.Unread != 7 || !c.Muted || !c.Archived || !c.LastAt.Equal(now.Add(2*time.Second)) && !c.LastAt.Equal(now) {
 		t.Errorf("the chat changed: %+v", c)
 	}
 	if h.status().Syncing {
 		t.Error("an answer on demand counts as the phone's own history")
 	}
-
-	// Alice's are still lost: her newest messages, under both of her addresses. The phone gives one of the two, and the
-	// other is asked for in the last way; then no more.
-	newest := func(mode bool) []pageAsk {
-		return []pageAsk{{chat: lidAlice, count: historyPage, mode: mode}, {chat: alice, count: historyPage, mode: mode}}
-	}
-	eventually(t, func() bool { return len(f.asked()) == 5 })
-	if got := f.asked()[3:]; !slices.Equal(got, newest(false)) {
-		t.Errorf("the newest: %+v", got)
-	}
-	f.emit(answer(t, lidAlice, webMsg(lidAlice, "A2", false, now.Add(time.Second), "", qrTicket("/v/qr"))))
-	eventually(t, func() bool { r, _ := h.ms.GetMessage(ctx, alice.String(), "A2"); return r.Msg.Kind == account.MsgImage })
-	eventually(t, func() bool { return len(f.asked()) == 7 })
-	if got := f.asked()[5:]; !slices.Equal(got, newest(true)) {
-		t.Errorf("the last way: %+v", got)
-	}
-	eventually(t, func() bool { r, _ := h.ms.GetMessage(ctx, alice.String(), "A1"); return r.Asked == askedInitial })
-
-	// An answer by id, as 1.2.1 asked, may still come: it is no new message.
-	late := evt(lidAlice, lidAlice, "A1", false, now, invite())
-	late.UnavailableRequestID = "REQ"
-	f.emit(late)
-	if r, _ := h.ms.GetMessage(ctx, alice.String(), "A1"); lost(r) || r.Msg.From != "As stored" {
-		t.Errorf("a late answer: %+v", r)
+	a1, _ := h.ms.GetMessage(ctx, alice.String(), "A1")
+	a2, _ := h.ms.GetMessage(ctx, alice.String(), "A2")
+	if a1.Msg.Text != "hi" || a2.Msg.Kind != account.MsgImage || a1.Msg.From != "As stored" {
+		t.Errorf("Alice: %+v %+v", a1.Msg, a2.Msg)
 	}
 	if c, _ := h.ms.GetChat(ctx, alice.String()); c.Unread != 0 {
 		t.Errorf("the answers count as %d new messages", c.Unread)
 	}
+	n := len(f.asked())
 	f.emit(&events.Connected{})
-	time.Sleep(700 * time.Millisecond)
-	if got := f.asked(); len(got) != 7 {
-		t.Errorf("asked again: %+v", got[7:])
+	time.Sleep(100 * time.Millisecond)
+	if got := f.asked(); len(got) != n {
+		t.Errorf("asked again: %q", about(got[n:]))
 	}
 }
 
-// Asking that was cut off goes on with the next connection where it was, also after a restart, and that of an earlier
-// link does not hold up a new one. What 1.2.1 asked for by its id is asked for in the ways that are new.
-func TestAskingGoesOnWhereItWasCutOff(t *testing.T) {
-	h := newHarness(t, true, askFast)
-	f := h.fake()
-	ctx := context.Background()
+// An answer by id, as 1.2.1 asked, may still come: it is no new message.
+func TestALateAnswerByID(t *testing.T) {
+	h := connected(t)
 	now := time.Now().Add(-time.Hour).Truncate(time.Second)
-	h.stored(group, bob, "G1", now, account.MsgOther)
-	h.stored(group, bob, "G2", now.Add(time.Second), account.MsgText)
-	h.stored(bob, bob, "B1", now, account.MsgOther)
-	h.a.updateMessage(bob.String(), "B1", func(r *msgstore.Record) bool { r.Asked = 2; return true })
-	asked := func(h *harness, chat types.JID, id string) int {
-		r, err := h.ms.GetMessage(ctx, chat.String(), id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return r.Asked
+	h.chat(msgstore.Chat{JID: alice.String(), HasHistory: true, LastAt: now})
+	h.stored(alice, alice, "A1", now, account.MsgOther)
+	late := evt(alice, alice, "A1", false, now, invite())
+	late.UnavailableRequestID = "REQ"
+	h.fake().emit(late)
+	if r, _ := h.ms.GetMessage(context.Background(), alice.String(), "A1"); lost(r) || r.Msg.From != "As stored" {
+		t.Errorf("%+v", r)
 	}
-	h.a.asked.Store(999) // an earlier link still waits to ask
-	f.online(errBoom)
-	eventually(t, func() bool { return len(f.asked()) == 2 && h.a.asked.Load() == 0 })
-	if got := f.asked(); got[0].before != "G2" || got[1].before != "" || asked(h, group, "G1") != askedAround || asked(h, bob, "B1") != 2 {
-		t.Errorf("%+v, asked %d %d", got, asked(h, group, "G1"), asked(h, bob, "B1"))
-	}
-
-	again := newHarness(t, true, askFast, func(d *Deps) { d.Messages = h.ms })
-	again.ms = h.ms
-	g := again.fake()
-	g.online(nil)
-	eventually(t, func() bool {
-		return asked(again, group, "G1") == askedInitial && asked(again, bob, "B1") == askedInitial
-	})
-	for _, p := range g.asked() {
-		if p.before != "" {
-			t.Errorf("the history was asked for twice: %+v", p)
-		}
-	}
-	if n := len(g.asked()); n != 4 {
-		t.Errorf("%d requests for two chats in two ways", n)
-	}
-	last := newHarness(t, true, askFast, func(d *Deps) { d.Messages = h.ms })
-	last.fake().online(nil)
-	eventually(t, func() bool { return last.a.asked.Load() != 0 })
-	time.Sleep(80 * time.Millisecond)
-	if got := last.fake().asked(); len(got) != 0 {
-		t.Errorf("a restarted worker asked again: %+v", got)
+	if c := h.chats()[alice.String()]; c.Unread != 0 {
+		t.Errorf("%d new messages", c.Unread)
 	}
 }
 
-// A long chat that is cut off goes on with the page it was at.
+// Asking for a long run of lost messages that is cut off goes on with the page it was at.
 func TestACutOffDoesNotStartOver(t *testing.T) {
 	h := newHarness(t, true, askFast)
 	f := h.fake()
 	now := time.Now().Add(-time.Hour).Truncate(time.Second)
 	h.stored(group, bob, "LAST", now, account.MsgText)
-	list := []kept{{id: "LAST", at: now}}
 	for i := range 80 {
-		id, at := "L"+strconv.Itoa(i), now.Add(-time.Duration(i+1)*time.Second)
-		h.stored(group, bob, id, at, account.MsgOther)
-		list = append(list, kept{id: id, at: at, lost: true})
+		h.stored(group, bob, "L"+strconv.Itoa(i), now.Add(-time.Duration(i+1)*time.Second), account.MsgOther)
 	}
 	f.mu.Lock()
 	f.failAfter = 2
+	f.onAsk = func(x pageAsk) { f.emit(answer(t, x.chat)) } // it has none of them any more
 	f.mu.Unlock()
-	if n, err := h.a.ask(f, askedAround, group.String(), list); n != 2 || err == nil {
-		t.Fatalf("%d requests, %v", n, err)
-	}
-	chats, lost, err := h.a.lostByChat()
-	if err != nil || lost != 80 {
-		t.Fatalf("%d lost, %v", lost, err)
+	p := &pager{a: h.a, cli: f}
+	if _, err := h.a.around(p); err == nil || p.sent != 2 {
+		t.Fatalf("%d requests, %v", p.sent, err)
 	}
 	f.mu.Lock()
 	f.failAfter = 0
 	f.mu.Unlock()
-	if _, err := h.a.ask(f, askedAround, group.String(), chats[group.String()]); err != nil {
-		t.Fatal(err)
+	if left, err := h.a.around(p); left || err != nil {
+		t.Fatal(left, err)
 	}
 	var from []string
 	for _, p := range f.asked() {
@@ -385,6 +327,9 @@ func TestACutOffDoesNotStartOver(t *testing.T) {
 	// The third failed, and is asked for again; the first two are not.
 	if !slices.Equal(from, []string{"LAST", "L24", "L49", "L49", "L74"}) {
 		t.Errorf("pages: %v", from)
+	}
+	if chats, err := h.a.lostByChat(); err != nil || len(chats) != 0 {
+		t.Errorf("%d chats are asked about again, %v", len(chats), err)
 	}
 }
 
@@ -408,37 +353,6 @@ func TestStretchesOfALongRun(t *testing.T) {
 	}
 	if got := run(0); !slices.Equal(got, []string{"LAST"}) {
 		t.Errorf("a run within a second: %v", got)
-	}
-}
-
-// The request the real client makes: the library's own before a message, and without one an anchor of none, as WhatsApp
-// Web's is.
-func TestHistoryRequest(t *testing.T) {
-	c, ok := NewWhatsmeowClient(context.Background(), netguard.NewHTTPClient())(&store.Device{}, nil).(*waClient)
-	if !ok {
-		t.Fatal("not the real client")
-	}
-	at := time.Unix(1_800_000_000, 0)
-	get := func(m *types.MessageInfo, initial bool) *waE2E.PeerDataOperationRequestMessage_HistorySyncOnDemandRequest {
-		p := c.historyRequest(m, 50, initial).GetProtocolMessage()
-		op := p.GetPeerDataOperationRequestMessage()
-		if p.GetType() != waE2E.ProtocolMessage_PEER_DATA_OPERATION_REQUEST_MESSAGE || op.GetPeerDataOperationRequestType() != waE2E.PeerDataOperationRequestType_HISTORY_SYNC_ON_DEMAND {
-			t.Fatalf("%v", p)
-		}
-		return op.GetHistorySyncOnDemandRequest()
-	}
-	r := get(&types.MessageInfo{MessageSource: types.MessageSource{Chat: alice, IsFromMe: true}, ID: "A1", Timestamp: at}, false)
-	if r.GetChatJID() != alice.String() || r.GetOldestMsgID() != "A1" || !r.GetOldestMsgFromMe() || r.GetOldestMsgTimestampMS() != at.Unix() ||
-		r.GetOnDemandMsgCount() != 50 || r.Mode != nil || r.SupportInlineResponse != nil {
-		t.Errorf("before a message: %v", r)
-	}
-	for _, initial := range []bool{false, true} {
-		r := get(&types.MessageInfo{MessageSource: types.MessageSource{Chat: alice}}, initial)
-		if r.GetChatJID() != alice.String() || r.OldestMsgID != nil || r.OldestMsgFromMe != nil || r.OldestMsgTimestampMS != nil ||
-			r.GetOnDemandMsgCount() != 50 || !r.GetSupportInlineResponse() ||
-			(r.GetMode() == waE2E.PeerDataOperationRequestMessage_HistorySyncOnDemandRequest_INITIAL_REVERSE_HISTORY) != initial || (r.Mode != nil) != initial {
-			t.Errorf("the newest, %v: %v", initial, r)
-		}
 	}
 }
 
@@ -484,18 +398,28 @@ func TestAskingLogsNoMarkers(t *testing.T) {
 	buf := &syncBuf{}
 	h := newHarness(t, true, askFast, withLog(logx.New(buf, zapcore.DebugLevel)))
 	f := h.fake()
-	h.stored(bob, bob, "MARKER1", time.Now().Add(-time.Hour), account.MsgOther)
-	f.online(nil)
-	eventually(t, func() bool { return strings.Contains(buf.String(), `"lost":1,"way":4,"requests":1`) })
+	phone := h.withPhone()
+	now := time.Now().Add(-time.Hour).Truncate(time.Second)
+	phone.chats[bob] = []*waHistorySync.HistorySyncMsg{
+		webMsg(bob, "MARKER0", false, now.Add(-time.Hour), "", text("MARKER")), webMsg(bob, "MARKER1", false, now, "", invite())}
+	h.chat(msgstore.Chat{JID: bob.String(), HasHistory: true, LastAt: now})
+	h.stored(bob, bob, "MARKER1", now, account.MsgOther)
+	f.online()
+	eventually(t, func() bool {
+		return strings.Contains(buf.String(), `"msg":"worker: asked the phone for missing messages","chats":1,"requests":2,"messages":1,"left":false`)
+	})
 	f.mu.Lock()
-	f.newestErr = errBoom
+	f.askErr = errBoom
 	f.mu.Unlock()
-	h.stored(bob, bob, "MARKER2", time.Now().Add(-time.Hour), account.MsgOther)
+	h.chat(msgstore.Chat{JID: alice.String(), HasHistory: true, LastAt: now})
+	h.stored(alice, alice, "MARKER2", now, account.MsgText)
 	h.a.asked.Store(0)
 	f.emit(&events.Connected{})
-	eventually(t, func() bool { return strings.Contains(buf.String(), "asking the phone for lost messages failed") })
+	eventually(t, func() bool {
+		return strings.Contains(buf.String(), "asking the phone for missing messages failed")
+	})
 	out := buf.String()
-	for _, mark := range []string{"MARKER", bob.User, "boom", "unsupported"} {
+	for _, mark := range []string{"MARKER", bob.User, alice.User, "boom", "unsupported", "3EB0FAKE"} {
 		if strings.Contains(out, mark) {
 			t.Errorf("%q is logged: %s", mark, out)
 		}

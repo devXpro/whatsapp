@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"strconv"
 	"strings"
@@ -248,6 +249,71 @@ func TestMongoTamperAndExpiresAt(t *testing.T) {
 	}
 	if _, err := s.GetMessage(ctx, markerJID, "T1"); !errors.Is(err, ErrOpen) {
 		t.Errorf("tampered: %v", err)
+	}
+}
+
+// TestKeepFor: what was stored for a shorter time stays as long as what comes now, and is not touched otherwise. Nothing
+// goes earlier, and a message from a clock that is ahead keeps its time.
+func TestKeepFor(t *testing.T) {
+	ctx := context.Background()
+	db := testDB(t)
+	const day = 24 * time.Hour
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	short := openOverLink(t, db, "a", "b", key(1), Options{Retention: 180 * day})
+	long := openOverLink(t, db, "a", "c", key(2), Options{Retention: 400 * day})
+	for id, at := range map[string]time.Time{"OLD": now.Add(-179 * day), "NEW": now.Add(-time.Minute), "AHEAD": now.Add(48 * time.Hour)} {
+		if err := short.PutMessage(ctx, msg(markerJID, id, at, id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := long.PutMessage(ctx, msg(markerJID, "LONG", now.Add(-10*day), "LONG")); err != nil {
+		t.Fatal(err)
+	}
+	if err := short.PutSent(ctx, "K", Sent{ID: "S", Chat: markerJID}); err != nil {
+		t.Fatal(err)
+	}
+	expires := func(coll string) map[int64]time.Time {
+		cur, err := db.Collection(coll).Find(ctx, bson.M{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ds []doc
+		if err := cur.All(ctx, &ds); err != nil {
+			t.Fatal(err)
+		}
+		out := map[int64]time.Time{}
+		for _, d := range ds {
+			out[d.TS] = *d.ExpiresAt
+		}
+		return out
+	}
+	before, sent := expires(CollMessages), expires(CollSent)
+	for range 2 { // again changes nothing
+		if err := KeepFor(ctx, mongodb.New(db), 365*day); err != nil {
+			t.Fatal(err)
+		}
+		after := expires(CollMessages)
+		if len(after) != 4 {
+			t.Fatalf("%v", after)
+		}
+		for ts, was := range before {
+			at := time.UnixMilli(ts)
+			want := at.Add(365 * day)
+			if at.After(now) || was.After(want) {
+				want = was
+			}
+			if !after[ts].Equal(want) {
+				t.Errorf("a message of %v goes %v, want %v (was %v)", at, after[ts], want, was)
+			}
+		}
+		if got := expires(CollSent); len(got) != 1 || !maps.EqualFunc(got, sent, time.Time.Equal) {
+			t.Errorf("receipts: %v, were %v", got, sent)
+		}
+	}
+	for _, id := range []string{"OLD", "NEW", "AHEAD"} {
+		if r, err := short.GetMessage(ctx, markerJID, id); err != nil || r.Msg.Text != id {
+			t.Errorf("%s: %+v %v", id, r.Msg, err)
+		}
 	}
 }
 

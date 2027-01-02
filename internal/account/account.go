@@ -148,7 +148,19 @@ type Chat struct {
 	Archived bool `json:"archived,omitempty"`
 	// IdentityChanged is when the contact's security code last changed (zero: never seen); tools and drafts show it.
 	IdentityChanged time.Time `json:"identity_changed,omitzero"`
+	// Older tells where the messages before the oldest stored one are.
+	Older Older `json:"older,omitempty"`
 }
+
+// Older is what is known of the messages of a chat before the oldest stored one.
+type Older string
+
+// The places of older messages.
+const (
+	OlderNone    Older = ""         // there are none
+	OlderComing  Older = "coming"   // the phone is being asked for them
+	OlderOnPhone Older = "on_phone" // only the phone may have them: past the retention window, or it did not send them
+)
 
 // ChatFilter narrows Chats.
 type ChatFilter struct {

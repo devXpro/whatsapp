@@ -88,6 +88,17 @@ func twinKind(m *waE2E.Message, of *waE2E.MessageAssociation) string {
 	return ""
 }
 
+// isPicture tells whether m is a picture or video, whether it is a twin, and with paired whether it says that a twin of
+// it follows.
+func isPicture(m *waE2E.Message) (is, twin, paired bool) {
+	m, of := unwrap(m)
+	if m.GetImageMessage() == nil && m.GetVideoMessage() == nil {
+		return false, false, false
+	}
+	return true, twinKind(m, of) != "", strings.HasSuffix(cmp.Or(m.GetImageMessage().GetContextInfo().GetPairedMediaType(),
+		m.GetVideoMessage().GetContextInfo().GetPairedMediaType()).String(), "_PARENT")
+}
+
 // convertMessage decides what a message does.
 func convertMessage(m *waE2E.Message) converted {
 	if m == nil {

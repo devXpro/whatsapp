@@ -55,8 +55,11 @@ type Limits struct {
 	SyncIdle          time.Duration // Syncing ends after this long without a history blob
 	AttachURL         int64         // an attachment fetched from a link (account.MaxAttachURL)
 	FetchTimeout      time.Duration // the whole fetch of an attachment link
-	AskWait           time.Duration // before the phone is asked for lost messages, and for its answers
+	AskWait           time.Duration // before the phone is asked for missing messages
 	AskPace           time.Duration // between two requests to the phone
+	AskAnswer         time.Duration // for the phone's answer to one
+	AskBurst          int           // requests for history in one go (300)
+	AskLater          time.Duration // before the next go
 	UploadWait        time.Duration // for a file the phone is asked to upload again
 }
 
@@ -75,6 +78,9 @@ var DefaultLimits = Limits{
 	FetchTimeout:      2 * time.Minute,
 	AskWait:           time.Minute,
 	AskPace:           2 * time.Second,
+	AskAnswer:         20 * time.Second,
+	AskBurst:          300,
+	AskLater:          time.Hour,
 	UploadWait:        25 * time.Second,
 }
 
@@ -119,6 +125,8 @@ type Account struct {
 	reachoutUntil time.Time
 	syncTimer     *time.Timer
 	retryTimer    *time.Timer
+	burstAt       time.Time // mayAsk: when the requests for history are counted from, and how many there were
+	burst         int
 
 	writeMu sync.Mutex // serialises read-modify-write of messages and chats
 	sendMu  sync.Mutex // serialises sends (idempotency by key)
@@ -130,9 +138,17 @@ type Account struct {
 	// again is held by the one request to the phone for a file (reupload) that runs; uploads brings the answers.
 	again   chan struct{}
 	uploads chan *events.MediaRetry
+	// pages brings the phone's answers to askPhone.
+	pages chan sentPage
 
 	groupEvents atomic.Int64 // group membership events seen, so a group refresh never undoes a newer one
-	asked       atomic.Int64 // the client generation askAgain runs or is through for; one cut off starts anew
+	asked       atomic.Int64 // the client generation askPhone runs or is through for; one cut off starts anew
+	asking      atomic.Int64 // how many askPhone run
+	deaf        atomic.Int64 // requests for the newest messages of a chat in a row the phone did not answer (newestSilent)
+
+	// paged are twins that pages of older history brought and that are shown: their originals may come with the next page.
+	// Only the history loop touches it.
+	paged map[string]bool
 }
 
 var _ account.Account = (*Account)(nil)
@@ -220,6 +236,15 @@ func New(ctx context.Context, d Deps) (*Account, error) {
 	if d.Limits.AskPace > 0 {
 		lim.AskPace = d.Limits.AskPace
 	}
+	if d.Limits.AskAnswer > 0 {
+		lim.AskAnswer = d.Limits.AskAnswer
+	}
+	if d.Limits.AskBurst > 0 {
+		lim.AskBurst = d.Limits.AskBurst
+	}
+	if d.Limits.AskLater > 0 {
+		lim.AskLater = d.Limits.AskLater
+	}
 	if d.Limits.UploadWait > 0 {
 		lim.UploadWait = d.Limits.UploadWait
 	}
@@ -230,7 +255,7 @@ func New(ctx context.Context, d Deps) (*Account, error) {
 	log := orNop(d.Log)
 	a := &Account{d: d, lim: lim, log: log, ctx: logx.WithZerolog(context.WithoutCancel(ctx), log), end: ctx.Done(),
 		hist: make(chan histJob, 64), idx: newIndex(lim.IndexBytes), bulk: make(chan struct{}, 1),
-		again: make(chan struct{}, 1), uploads: make(chan *events.MediaRetry, 8)}
+		again: make(chan struct{}, 1), uploads: make(chan *events.MediaRetry, 8), pages: make(chan sentPage, 8), paged: map[string]bool{}}
 
 	dev, err := d.Devices.GetDevice(ctx)
 	if err != nil {

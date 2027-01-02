@@ -70,7 +70,7 @@ type Server struct {
 	workerLog io.Writer
 }
 
-// New makes sure the indexes exist and returns the server.
+// New makes sure the indexes exist and the stored messages stay for the retention, and returns the server.
 func New(ctx context.Context, cfg Config) (*Server, error) {
 	if cfg.DB == nil {
 		return nil, errors.New("records: no database")
@@ -86,6 +86,9 @@ func New(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, err
 	}
 	s := newServer(cfg.Log, cfg.WorkerLog)
+	if err := msgstore.KeepFor(ctx, db, cfg.Retention); err != nil {
+		s.log.Warn("the stored messages keep the time they had to go: the database refused to change it")
+	}
 	s.db = db
 	s.wa = func(p docdb.Person, sp docdb.Spend) ipc.Handler { return wastore.Serve(db, p, sp) }
 	s.msg = func(p docdb.Person, sp docdb.Spend) ipc.Handler { return msgstore.Serve(db, p, sp, cfg.Retention) }

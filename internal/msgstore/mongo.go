@@ -62,6 +62,22 @@ func EnsureIndexes(ctx context.Context, db docdb.DB) error {
 	return nil
 }
 
+// KeepFor makes every stored message stay for retention from its time, as PutMessage stores a new one: those a version
+// that kept them for less stored would go too early. It never makes one go earlier, and leaves one from a clock that is
+// ahead as it is.
+func KeepFor(ctx context.Context, db docdb.DB, retention time.Duration) error {
+	until := bson.D{{Key: "$add", Value: bson.A{bson.D{{Key: "$toDate", Value: "$ts"}}, retention.Milliseconds()}}}
+	err := db.Write(ctx, CollMessages, []docdb.Write{{Kind: docdb.UpdateComputed,
+		Filter: bson.D{{Key: "expires_at", Value: bson.D{{Key: "$exists", Value: true}}},
+			{Key: "ts", Value: bson.D{{Key: "$lte", Value: time.Now().UnixMilli()}}},
+			{Key: "$expr", Value: bson.D{{Key: "$lt", Value: bson.A{"$expires_at", until}}}}},
+		Doc: bson.D{{Key: "expires_at", Value: until}}}})
+	if err != nil {
+		return fmt.Errorf("msgstore: keeping the messages longer: %w", ErrBackend)
+	}
+	return nil
+}
+
 func notExpired(now int64) bson.D {
 	return bson.D{{Key: "$or", Value: []bson.D{
 		{{Key: "expires_at", Value: bson.D{{Key: "$exists", Value: false}}}},

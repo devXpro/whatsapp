@@ -133,6 +133,8 @@ func (d DB) Write(ctx context.Context, coll string, ws []docdb.Write) error {
 			models[i] = mongo.NewDeleteManyModel().SetFilter(w.Filter)
 		case docdb.UpdateFields:
 			models[i] = mongo.NewUpdateManyModel().SetFilter(w.Filter).SetUpdate(bson.D{{Key: "$set", Value: w.Doc}})
+		case docdb.UpdateComputed:
+			models[i] = mongo.NewUpdateManyModel().SetFilter(w.Filter).SetUpdate(mongo.Pipeline{{{Key: "$set", Value: w.Doc}}})
 		default:
 			return errors.New("mongodb: an unknown write")
 		}

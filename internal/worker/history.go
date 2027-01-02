@@ -212,7 +212,8 @@ func (a *Account) applyPushNames(cli Client, raw []byte) {
 // applyConversation keeps one conversation of a blob (its bytes): its chat and its newest HistoryPerChat messages
 // inside the retention window, decoded one at a time and handed to whatsmeow (their secrets) in batches. A
 // conversation whose fields other than the messages are over historyItemCost, or that does not decode, is dropped.
-// One the phone sent on demand (askAgain) only fills lost messages; the chat and the others stay as they are.
+// One the phone sent on demand (askPhone) adds the messages that are missing and fills the lost ones; the chat and the
+// others stay as they are.
 func (a *Account) applyConversation(cli Client, st *waHistorySync.HistorySync_HistorySyncType, raw []byte) {
 	convDesc := (&waHistorySync.Conversation{}).ProtoReflect().Descriptor()
 	if _, ok := decodedCost(convDesc, raw, convMessages, historyItemCost); !ok {
@@ -240,11 +241,17 @@ func (a *Account) applyConversation(cli Client, st *waHistorySync.HistorySync_Hi
 		return
 	}
 	now := a.d.Now()
+	got := sentPage{chat: ref, end: lastPage(conv)}
 	picked := pickMessages(raw, a.lim.HistoryPerChat, func(ts int64) bool {
-		return a.d.Retention <= 0 || now.Sub(time.Unix(ts, 0)) < a.d.Retention
+		in := a.d.Retention <= 0 || now.Sub(time.Unix(ts, 0)) < a.d.Retention
+		got.past = got.past || (!in && ts > 0)
+		return in
 	})
 	onDemand := st != nil && *st == waHistorySync.HistorySync_ON_DEMAND
 	stored := 0
+	// Of a page on demand: the messages that were not stored before, and the pictures among them.
+	fresh := map[string]bool{}
+	var originals []original
 	first := true
 	var batch []*waWeb.WebMessageInfo
 	var batchCost int64
@@ -268,12 +275,24 @@ func (a *Account) applyConversation(cli Client, st *waHistorySync.HistorySync_Hi
 			if jid.Server == types.HiddenUserServer && ref != jid.String() {
 				ev.Info.Chat, _ = types.ParseJID(ref)
 			}
-			if onDemand {
-				a.fill(ev)
-				continue
+			if onDemand && !fresh[ev.Info.ID] { // one that is comes again as its edit
+				if _, err := a.d.Messages.GetMessage(a.ctx, ref, ev.Info.ID); !errors.Is(err, msgstore.ErrNotFound) {
+					a.fill(ev)
+					continue
+				}
+				fresh[ev.Info.ID] = true
 			}
 			a.storeEvent(ev, false)
 			stored++
+			if !onDemand {
+				continue
+			}
+			switch is, twin, paired := isPicture(ev.Message); {
+			case is && !twin:
+				originals = append(originals, original{info: ev.Info, paired: paired})
+			case is && len(a.paged) < maxPaged:
+				a.paged[ikey(ref, ev.Info.ID)] = true
+			}
 		}
 		batch, batchCost = nil, 0
 	}
@@ -287,6 +306,10 @@ func (a *Account) applyConversation(cli Client, st *waHistorySync.HistorySync_Hi
 		if proto.Unmarshal(m.b, hm) != nil || hm.GetMessage() == nil {
 			continue
 		}
+		if k := hm.GetMessage().GetKey(); got.oldest.ID == "" {
+			got.oldest = types.MessageInfo{ID: k.GetID(), MessageSource: types.MessageSource{IsFromMe: k.GetFromMe()},
+				Timestamp: time.Unix(m.ts, 0)}
+		}
 		if len(batch) > 0 && (len(batch) == historyBatch || batchCost+c > historyBatchCost) {
 			flush()
 		}
@@ -295,9 +318,15 @@ func (a *Account) applyConversation(cli Client, st *waHistorySync.HistorySync_Hi
 	if first || len(batch) > 0 {
 		flush()
 	}
-	if !onDemand {
-		a.keepChat(ref, conv, stored > 0, now)
+	if onDemand {
+		for _, o := range originals { // the page after this one has come before it, with the twins of some of its pictures
+			a.claim(ref, o)
+		}
+		got.added = len(fresh)
+		a.answered(got)
+		return
 	}
+	a.keepChat(ref, conv, stored > 0, now)
 }
 
 // keepChat updates the chat of a history conversation: names, unread, archived, muted, and its last time when the

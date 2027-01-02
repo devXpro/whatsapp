@@ -363,7 +363,8 @@ func TestManyRequests(t *testing.T) {
 	wg.Wait()
 	assert.Zero(t, failed.Load())
 	assert.LessOrEqual(t, most.Load(), int64(maxRequests))
-	assert.Empty(t, s.slots, "every slot is free again")
+	// An answer leaves before its slot is free.
+	assert.Eventually(t, func() bool { return len(s.slots) == 0 }, 5*time.Second, time.Millisecond, "every slot is free again")
 }
 
 func TestServeNeedsAPerson(t *testing.T) {

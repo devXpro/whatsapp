@@ -36,11 +36,12 @@ type WriteKind int
 
 // The kinds of writes.
 const (
-	Replace      WriteKind = iota // replace the document with Doc, or insert Doc
-	SetOnInsert                   // insert a document with the fields Doc unless there is one
-	DeleteOne                     // delete one document
-	DeleteMany                    // delete every document
-	UpdateFields                  // set the fields Doc of every document
+	Replace        WriteKind = iota // replace the document with Doc, or insert Doc
+	SetOnInsert                     // insert a document with the fields Doc unless there is one
+	DeleteOne                       // delete one document
+	DeleteMany                      // delete every document
+	UpdateFields                    // set the fields Doc of every document
+	UpdateComputed                  // the same, the values of Doc being expressions over the document
 )
 
 // Write is one write of an ordered batch.

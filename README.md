@@ -3,7 +3,7 @@
 A [Family Hub](https://github.com/devXpro/family-hub) module: your own WhatsApp in your assistant. Each person of a
 family links their own WhatsApp as a companion device (like WhatsApp Web) and reads, searches and sends messages
 through ChatGPT or Claude; nobody else, in the family or outside it, sees it. Connector URL:
-`https://<hub>/mcp/whatsapp`. Version 1.2.2 (`version` in `hub-module.yaml` and in `cmd/whatsapp/main.go`). It needs
+`https://<hub>/mcp/whatsapp`. Version 1.2.3 (`version` in `hub-module.yaml` and in `cmd/whatsapp/main.go`). It needs
 Family Hub v1.24.0 or later: the linking runs in the hub's own Setup, which shows the module's pairing code; the
 module has no tab of its own.
 
@@ -19,7 +19,7 @@ bridges. **Read the next section before you link a number.**
   it cannot take it to zero. You link a number at your own risk; use one whose loss you can bear.
 - **The module stays connected** while you are linked: a linked device only receives messages while it is online and
   WhatsApp keeps no history for it. So your messages are stored on the hub's server, **encrypted with a key of your
-  own, for 180 days**, and then deleted. The root user of the hub's server can still reach them while the module
+  own, for 365 days**, and then deleted. The root user of the hub's server can still reach them while the module
   runs.
 - **Only your own account.** Each person sees only their own chats; the hub gives the module the person's identity on
   every call.
@@ -32,9 +32,9 @@ bridges. **Read the next section before you link a number.**
 |---|---|---|
 | `whatsapp_chats` | read | Your chats: name, kind (person or group), unread count, the last message and its time. Filters: unread only, name. |
 | `whatsapp_read` | read | A chat's messages (30 by default, at most 100): sender, time in Europe/Warsaw, reply, forward and edit markers, media as references. A message of a type the module cannot show yet says what it is in `raw_type`. It does **not** mark them read. |
-| `whatsapp_search` | read | Messages holding some words, in one chat or in all, over the module's own copy of the last 180 days. |
+| `whatsapp_search` | read | Messages holding some words, in one chat or in all, over the module's own copy of the last 365 days. |
 | `whatsapp_media` | read | One photo, sticker or document by its media reference, size-capped (images shrunk to 800 px). WhatsApp's servers keep a file for about two weeks; an older one is uploaded again by your phone, which has to be online. |
-| `whatsapp_prepare_message` | write | A draft, a new message or a reply, into a chat with earlier messages (anyone's, yours included, within the last 180 days), or a group you are in; nothing is sent. It answers with the exact recipient (name and number), the text and a draft id. |
+| `whatsapp_prepare_message` | write | A draft, a new message or a reply, into a chat with earlier messages (anyone's, yours included, within the last 365 days), or a group you are in; nothing is sent. It answers with the exact recipient (name and number), the text and a draft id. |
 | `whatsapp_send_prepared` | write | Sends a draft once, after the person said yes to it. The arguments must match the draft; the recipient comes from the draft, never from the call. Never set it to "always allow". |
 | `whatsapp_mark_read` | write | Marks a chat read; the senders then see the blue ticks. Only when the person asks. Never set it to "always allow". |
 
@@ -43,6 +43,11 @@ Not in version 1: editing or deleting sent messages, reacting, forwarding, statu
 A chat shows a photo once: WhatsApp sends an HD copy, or the video of a live photo, as a message of its own, and an
 album as an empty message before its pictures, and the module leaves those out. A message from a business (a ticket, a
 bill) shows its picture or file with its texts and the links of its buttons.
+
+When you link, your phone gives the module about three months of messages at once, and of a chat that was quiet since only
+the newest one. The module then asks it for the rest of the 365 days by itself, chat by chat. That takes minutes, the phone
+has to be online, and it may show "Syncing WhatsApp with Google Chrome" meanwhile. What is older stays on the phone only, and
+`whatsapp_read` says so at the start of a chat.
 
 People have the names your contacts give them at the moment you read, also in messages that came before the contacts
 did, and a mention (`@` and a row of digits inside WhatsApp) shows the person's name, or the number.

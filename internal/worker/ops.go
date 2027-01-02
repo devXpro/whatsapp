@@ -74,7 +74,7 @@ func (a *Account) toChat(ctx context.Context, p *people, c msgstore.Chat) accoun
 	}
 	return account.Chat{Ref: c.JID, Kind: c.Kind, Name: c.Name(), Phone: c.Phone, Unread: c.Unread, LastAt: c.LastAt,
 		Last: last, Member: c.Member, HasHistory: c.HasHistory, Sendable: sendable(c) && a.linked(), Muted: c.Muted,
-		Archived: c.Archived, IdentityChanged: c.IdentityChanged}
+		Archived: c.Archived, IdentityChanged: c.IdentityChanged, Older: a.olderOf(c, last != nil)}
 }
 
 // Chats implements account.Account.

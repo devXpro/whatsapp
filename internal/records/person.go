@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	// budget is how much one person's records may take (docdb.Cost). 180 days of a busy account are a fraction of it;
+	// budget is how much one person's records may take (docdb.Cost). A year of a busy account is a fraction of it;
 	// the hub sets no limit on a module's database, and its disk is everybody's.
 	budget = 1 << 30
 	// measureEvery is how often a person at the budget is measured again: a measure reads all of their records.

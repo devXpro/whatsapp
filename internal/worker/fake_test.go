@@ -35,11 +35,10 @@ type sentCall struct {
 
 type pageAsk struct {
 	chat   types.JID
-	before string // "" for the newest messages
+	before string
 	fromMe bool
 	at     time.Time
 	count  int
-	mode   bool
 }
 
 type markCall struct {
@@ -91,10 +90,10 @@ type fakeClient struct {
 
 	panicOnPN any // PNForLID panics with this value when set
 
-	pages     []pageAsk // RequestHistory calls
-	askErr    error     // of every request to the phone
-	newestErr error     // of one for the newest messages
-	failAfter int       // after so many requests the next fails; 0: none
+	pages     []pageAsk     // RequestHistory calls
+	onAsk     func(pageAsk) // the phone's answer to one
+	askErr    error         // of every request to the phone
+	failAfter int           // after so many requests for history the next fails; 0: none
 
 	uploadAsks []types.MessageInfo     // RequestUpload calls
 	onUpload   func(types.MessageInfo) // the phone's answer to one
@@ -307,18 +306,19 @@ func (f *fakeClient) LIDForPN(_ context.Context, pn types.JID) (types.JID, bool)
 	return types.EmptyJID, false
 }
 
-func (f *fakeClient) RequestHistory(_ context.Context, before *types.MessageInfo, count int, mode bool) error {
+func (f *fakeClient) RequestHistory(_ context.Context, before *types.MessageInfo, count int) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.pages = append(f.pages, pageAsk{chat: before.Chat, before: before.ID, fromMe: before.IsFromMe, at: before.Timestamp,
-		count: count, mode: mode})
+	ask := pageAsk{chat: before.Chat, before: before.ID, fromMe: before.IsFromMe, at: before.Timestamp, count: count}
+	f.pages = append(f.pages, ask)
+	cb, err := f.onAsk, f.askErr
 	if f.failAfter > 0 && len(f.pages) > f.failAfter {
-		return errBoom
+		err = errBoom
 	}
-	if before.ID == "" && f.newestErr != nil {
-		return f.newestErr
+	f.mu.Unlock()
+	if cb != nil && err == nil {
+		go cb(ask)
 	}
-	return f.askErr
+	return err
 }
 
 func (f *fakeClient) RequestUpload(_ context.Context, m *types.MessageInfo, _ []byte) error {

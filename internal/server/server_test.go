@@ -299,7 +299,7 @@ func TestManifestMatchesTheModule(t *testing.T) {
 	assert.Empty(t, m.Forms, "no forms")
 	assert.True(t, m.PersonDelete)
 	assert.True(t, m.Usage)
-	assert.Equal(t, "1.2.2", m.Version)
+	assert.Equal(t, "1.2.3", m.Version)
 	assert.True(t, m.Requests, "the hub polls for the workers the module asks for")
 	require.Contains(t, m.Workers, hubworker.Kind)
 	assert.Equal(t, []string{"/whatsapp", "worker"}, m.Workers[hubworker.Kind].Command)
@@ -339,7 +339,7 @@ func TestManifestMatchesTheModule(t *testing.T) {
 	assert.Contains(t, m.SetupSteps[1].Note["en"], "Link with phone number instead")
 	for _, lang := range langs {
 		note := m.SetupSteps[0].Note[lang]
-		assert.Contains(t, note, "180", lang)
+		assert.Contains(t, note, "365", lang)
 		assert.LessOrEqual(t, strings.Count(note, ". "), 1, "at most two short sentences before the field: %s", note)
 	}
 	assert.Contains(t, m.SetupSteps[0].Note["en"], "WhatsApp may restrict")

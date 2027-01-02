@@ -43,15 +43,15 @@ import (
 )
 
 // version is set at build time (-ldflags "-X main.version=…").
-var version = "1.2.2"
+var version = "1.2.3"
 
 const (
 	// defaultListen is http.port in hub-module.yaml.
 	defaultListen = ":8080"
 	// defaultDatabase is the database when the URL names none.
 	defaultDatabase = "whatsapp"
-	// retention is how long messages are kept (the setup's first step says 180 days).
-	retention = 180 * 24 * time.Hour
+	// retention is how long messages are kept (the setup's first step says 365 days).
+	retention = 365 * 24 * time.Hour
 	// workersTimeout bounds the stop of the workers and drainTimeout the HTTP drain after it: together less than the
 	// 30 s the deployer gives the module.
 	workersTimeout = 20 * time.Second

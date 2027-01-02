@@ -11,24 +11,31 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/devXpro/whatsapp/internal/docdb"
 	"github.com/devXpro/whatsapp/internal/ipc"
+	"github.com/devXpro/whatsapp/internal/msgstore"
 	"github.com/devXpro/whatsapp/internal/testmongo"
 )
 
 func TestMain(m *testing.M) { os.Exit(testmongo.Main(m)) }
 
-func onMongo(t *testing.T) *Server {
+func testDB(t *testing.T) *mongo.Database {
 	t.Helper()
 	ctx := context.Background()
 	c, err := mongo.Connect(options.Client().ApplyURI(testmongo.URL()))
 	require.NoError(t, err)
 	db := c.Database("records_" + strings.ToLower(rand.Text()[:12]))
 	t.Cleanup(func() { _ = db.Drop(ctx); _ = c.Disconnect(ctx) })
-	s, err := New(ctx, Config{DB: db, Retention: testRetention})
+	return db
+}
+
+func onMongo(t *testing.T) *Server {
+	t.Helper()
+	s, err := New(context.Background(), Config{DB: testDB(t), Retention: testRetention})
 	require.NoError(t, err)
 	return s
 }
@@ -48,6 +55,24 @@ func TestWipe(t *testing.T) {
 		require.Empty(t, rs, coll)
 	}
 	require.Equal(t, before, stored(t, b))
+}
+
+// TestALongerRetention: a main process that keeps messages longer keeps the ones its predecessor stored as long.
+func TestALongerRetention(t *testing.T) {
+	ctx := context.Background()
+	db := testDB(t)
+	expires := func() time.Time {
+		raw, err := db.Collection(msgstore.CollMessages).FindOne(ctx, bson.D{}).Raw()
+		require.NoError(t, err)
+		return raw.Lookup("expires_at").Time()
+	}
+	s, err := New(ctx, Config{DB: db, Retention: testRetention})
+	require.NoError(t, err)
+	fill(t, dial(t, s, "acc", "a"), "acc", "a")
+	before := expires()
+	_, err = New(ctx, Config{DB: db, Retention: testRetention + time.Hour})
+	require.NoError(t, err)
+	require.Equal(t, before.Add(time.Hour), expires())
 }
 
 // TestBudgetOnMongo: what the database holds is what the budget counts, at least docdb.MinCost for a record.

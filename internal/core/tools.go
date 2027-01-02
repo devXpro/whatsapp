@@ -178,8 +178,13 @@ func (s *Service) Read(ctx context.Context, c Caller, ref, before string, limit 
 		for _, m := range slices.Backward(msgs) {
 			items = append(items, s.message(m))
 		}
-		if len(msgs) == limit {
+		switch {
+		case len(msgs) == limit:
 			head.Older = fmt.Sprintf("whatsapp_read with before=%s", s.stamp(msgs[len(msgs)-1].Time))
+		case ch.Older == account.OlderComing:
+			head.Older = "not here yet: they are being fetched from the person's phone, which has to be online; read again later"
+		case ch.Older == account.OlderOnPhone:
+			head.Older = "not here: if there are any, they are only in WhatsApp on the person's phone"
 		}
 		return listing(head, "messages", items), nil
 	})

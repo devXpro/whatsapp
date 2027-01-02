@@ -10,7 +10,6 @@ import (
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
-	"go.uber.org/zap"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -21,7 +20,7 @@ import (
 
 // A message of a type this version cannot show (account.MsgOther) is stored with the name of what it is and its raw
 // bytes, so that a later version can read it. Versions before 1.2.1 kept neither: those messages are lost here, but not
-// on the person's phone, which is asked for them once (askAgain).
+// on the person's phone, which is asked for them (around, older).
 
 const (
 	maxRaw     = 64 << 10 // the raw bytes kept of a message
@@ -153,61 +152,47 @@ const (
 	askTimeout  = 30 * time.Second
 )
 
-// The ways to ask the phone for a lost message, in turn; msgstore.Record.Asked holds the last one tried. 2 was the message
-// itself by its id, in 1.2.1: the phone did not answer that.
+// The ways to ask the phone for a lost message; msgstore.Record.Asked holds the last one tried. 2 was the message itself by
+// its id, in 1.2.1, and 3 and 4 the newest messages of its chat with no message named, in 1.2.2: the phone answers none of
+// these.
 const (
-	askedAround  = 1 // the history before a later message
-	askedNewest  = 3 // the newest messages of its chat, as WhatsApp Web asks for a chat it holds nothing of
-	askedInitial = 4 // the same in the protocol's own mode for it
+	askedAround = 1 // the history before a later message
+	askedNewest = 5 // the history of its chat before a later message of another chat (older)
 )
 
-// kept is a stored message as askAgain sees it.
+// kept is a stored message as lostByChat sees it.
 type kept struct {
 	id     string
 	at     time.Time
 	fromMe bool
-	lost   bool // to be asked for
-	asked  int  // the last way a lost one was asked for
+	lost   bool // and not asked for around a later one yet
 }
 
-// askAgain asks the person's own phone for the lost messages, each of them once in a way, the next way for what the one
-// before did not bring. Nobody but the phone sees the requests; the answers go to fill.
-func (a *Account) askAgain(gen int, cli Client) {
-	defer a.recovered("ask again")
-	if a.asked.Swap(int64(gen)) == int64(gen) {
-		return
+// around asks for every lost message that has a later one, by the history before that one, once. It answers whether
+// something is left for later because the phone is away.
+func (a *Account) around(p *pager) (bool, error) {
+	chats, err := a.lostByChat()
+	if err != nil {
+		return false, err
 	}
-	through := false
-	defer func() {
-		if !through {
-			a.asked.CompareAndSwap(int64(gen), 0)
-		}
-	}()
-	wait := true // for what WhatsApp kept while the worker was away, then for the answers
-	for _, way := range []int{askedAround, askedNewest, askedInitial} {
-		if (wait && !a.pause(a.lim.AskWait)) || a.client(gen) == nil {
-			return
-		}
-		chats, lost, err := a.lostByChat()
-		if err != nil {
-			a.log.Warn("worker: looking for lost messages failed")
-			return
-		}
-		if lost == 0 {
-			break
-		}
-		sent := 0
-		for chat, list := range chats {
-			n, err := a.ask(cli, way, chat, list)
-			if sent += n; err != nil {
-				a.log.Warn("worker: asking the phone for lost messages failed")
-				return
+	for chat, list := range chats {
+		for _, pg := range stretches(list) {
+			_, ok, err := p.page(chat, "", pg.before)
+			if err != nil {
+				return false, err
+			}
+			if !ok {
+				if there, err := p.there(); err != nil || !there {
+					p.away = err == nil
+					return true, err
+				}
+			}
+			for _, id := range pg.ids {
+				a.updateMessage(chat, id, func(r *msgstore.Record) bool { r.Asked = askedAround; return lost(*r) })
 			}
 		}
-		a.log.Info("worker: asked the phone for lost messages", zap.Int("lost", lost), zap.Int("way", way), zap.Int("requests", sent))
-		wait = sent > 0
 	}
-	through = true
+	return false, nil
 }
 
 // pause waits for d and tells whether the worker still runs.
@@ -220,21 +205,20 @@ func (a *Account) pause(d time.Duration) bool {
 	}
 }
 
-// lostByChat answers every chat with a lost message the phone was not asked for in every way yet, its messages newest
-// first, and how many are lost.
-func (a *Account) lostByChat() (map[string][]kept, int, error) {
-	chats, short, n := map[string][]kept{}, map[string]bool{}, 0
+// lostByChat answers every chat with a lost message that was not asked for around a later one yet, its messages newest
+// first.
+func (a *Account) lostByChat() (map[string][]kept, error) {
+	chats, some := map[string][]kept{}, map[string]bool{}
 	err := a.d.Messages.Scan(a.ctx, func(r msgstore.Record) error {
-		m := kept{id: r.Msg.ID, at: r.Msg.Time, fromMe: r.Msg.FromMe}
-		if lost(r) && r.Asked < askedInitial {
-			m.lost, m.asked, short[r.Msg.Chat] = true, r.Asked, true
-			n++
+		m := kept{id: r.Msg.ID, at: r.Msg.Time, fromMe: r.Msg.FromMe, lost: lost(r) && r.Asked != askedAround}
+		if m.lost {
+			some[r.Msg.Chat] = true
 		}
 		chats[r.Msg.Chat] = append(chats[r.Msg.Chat], m)
 		return nil
 	})
-	maps.DeleteFunc(chats, func(chat string, _ []kept) bool { return !short[chat] })
-	return chats, n, err
+	maps.DeleteFunc(chats, func(chat string, _ []kept) bool { return !some[chat] })
+	return chats, err
 }
 
 // addresses answers the JIDs the phone may know a chat or a person by: the LID first, when one is known, and the phone
@@ -273,8 +257,7 @@ func (a *Account) sources(cli Client, chat, sender string) []types.MessageSource
 	return out
 }
 
-// page is a request for history: the messages of a chat before one, or the newest when that has no id, and the ids of the
-// lost ones it is for.
+// page is a request for the messages of a chat before one, and the ids of the lost ones it is for.
 type page struct {
 	before types.MessageInfo
 	ids    []string
@@ -287,7 +270,7 @@ func stretches(list []kept) []page {
 	var out []page
 	from := -1 // the message the last page ends before
 	for i, m := range list {
-		if !m.lost || m.asked >= askedAround {
+		if !m.lost {
 			continue
 		}
 		// The phone counts messages that are not stored here too: only half of a page is taken for granted.
@@ -306,47 +289,6 @@ func stretches(list []kept) []page {
 		out[len(out)-1].ids = append(out[len(out)-1].ids, m.id)
 	}
 	return out
-}
-
-// newestPage answers the one page of the newest messages, for every lost message of list not asked for in way yet.
-func newestPage(list []kept, way int) []page {
-	var p page
-	for _, m := range list {
-		if m.lost && m.asked < way {
-			p.ids = append(p.ids, m.id)
-		}
-	}
-	if len(p.ids) == 0 {
-		return nil
-	}
-	return []page{p}
-}
-
-// ask asks for the lost messages of a chat (its messages, newest first) in one way, under each of its addresses, and
-// answers how many requests it sent. What was asked for is recorded page by page, so a cut-off does not start over.
-func (a *Account) ask(cli Client, way int, chat string, list []kept) (int, error) {
-	pages := stretches(list)
-	if way != askedAround {
-		pages = newestPage(list, way)
-	}
-	sent := 0
-	for _, p := range pages {
-		for _, p.before.Chat = range a.addresses(cli, chat) {
-			if err := a.request(func(ctx context.Context) error {
-				return cli.RequestHistory(ctx, &p.before, historyPage, way == askedInitial)
-			}); err != nil {
-				return sent, err
-			}
-			sent++
-		}
-		for _, id := range p.ids {
-			a.updateMessage(chat, id, func(r *msgstore.Record) bool {
-				r.Asked = way
-				return lost(*r)
-			})
-		}
-	}
-	return sent, nil
 }
 
 // request sends one request to the phone, AskPace after the one before.

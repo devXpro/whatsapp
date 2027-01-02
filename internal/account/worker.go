@@ -11,7 +11,7 @@ type WorkerParams struct {
 	Account string `json:"acc"`
 	Person  string `json:"sub"`
 	DataKey []byte `json:"data_key"`
-	// Retention is how long messages are kept (180 days in production).
+	// Retention is how long messages are kept (365 days in production).
 	Retention time.Duration `json:"retention"`
 	// Debug allows library logs below Info in tests only; production never sets it.
 	Debug bool `json:"debug,omitempty"`

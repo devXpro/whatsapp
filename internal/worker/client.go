@@ -71,10 +71,9 @@ type Client interface {
 	PNForLID(ctx context.Context, lid types.JID) (types.JID, bool)
 	// LIDForPN maps a phone JID to its LID when known.
 	LIDForPN(ctx context.Context, pn types.JID) (types.JID, bool)
-	// RequestHistory asks the person's own phone for the count messages of a chat before the given one, or for the newest
-	// ones when before has no id; initial picks the protocol's own mode for that. The answer, if any, is a history blob of
-	// the type ON_DEMAND. Nobody but the phone sees it.
-	RequestHistory(ctx context.Context, before *types.MessageInfo, count int, initial bool) error
+	// RequestHistory asks the person's own phone for the count messages of a chat before the given one. The answer, if any,
+	// is a history blob of the type ON_DEMAND. Nobody but the phone sees it.
+	RequestHistory(ctx context.Context, before *types.MessageInfo, count int) error
 	// RequestUpload asks the person's own phone to upload the file of a message again. The answer, if any, is an
 	// events.MediaRetry. Nobody but the phone sees it.
 	RequestUpload(ctx context.Context, m *types.MessageInfo, mediaKey []byte) error
@@ -244,24 +243,9 @@ func (c *waClient) LIDForPN(ctx context.Context, pn types.JID) (types.JID, bool)
 	}
 	return lid, true
 }
-func (c *waClient) RequestHistory(ctx context.Context, before *types.MessageInfo, count int, initial bool) error {
-	_, err := c.cli.SendPeerMessage(ctx, c.historyRequest(before, count, initial))
+func (c *waClient) RequestHistory(ctx context.Context, before *types.MessageInfo, count int) error {
+	_, err := c.cli.SendPeerMessage(ctx, c.cli.BuildHistorySyncRequest(before, count))
 	return err
-}
-
-// historyRequest is the library's request for the messages before one. Without one it has no anchor, as WhatsApp Web asks
-// for a chat it holds nothing of (WAWebSendNonMessageDataRequest).
-func (c *waClient) historyRequest(before *types.MessageInfo, count int, initial bool) *waE2E.Message {
-	m := c.cli.BuildHistorySyncRequest(before, count)
-	if before.ID == "" {
-		r := m.GetProtocolMessage().GetPeerDataOperationRequestMessage().GetHistorySyncOnDemandRequest()
-		r.OldestMsgID, r.OldestMsgFromMe, r.OldestMsgTimestampMS = nil, nil, nil
-		r.SupportInlineResponse = proto.Bool(true)
-		if initial {
-			r.Mode = waE2E.PeerDataOperationRequestMessage_HistorySyncOnDemandRequest_INITIAL_REVERSE_HISTORY.Enum()
-		}
-	}
-	return m
 }
 func (c *waClient) RequestUpload(ctx context.Context, m *types.MessageInfo, mediaKey []byte) error {
 	return c.cli.SendMediaRetryReceipt(ctx, m, mediaKey)
